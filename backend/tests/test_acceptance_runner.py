@@ -9,7 +9,11 @@ contains the real frozen samples, backend dependencies and frontend build config
 """
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 
 spec = importlib.util.spec_from_file_location('acceptance_runner', Path(__file__).parents[2] / 'scripts/test_runner.py')
@@ -208,3 +212,96 @@ def test_cleaner_rejects_non_test_and_symlink_targets(tmp_path,monkeypatch):
     path.symlink_to(tmp_path,target_is_directory=True)
     with pytest.raises(ValueError):
         resources.runtime_db(path)
+
+
+def _git(repo, *args):
+    return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def _git_repo(path):
+    path.mkdir()
+    _git(path, 'init', '-q')
+    _git(path, 'config', 'user.email', 'test@example.invalid')
+    _git(path, 'config', 'user.name', 'Test')
+    (path / 'tracked.py').write_text('v1')
+    _git(path, 'add', 'tracked.py')
+    _git(path, 'commit', '-qm', 'base')
+    return path
+
+
+def test_git_changes_recognizes_add_modify_delete_rename_and_failure(tmp_path):
+    repo = _git_repo(tmp_path / 'repo')
+    for name in ('delete.py', 'rename.py'):
+        (repo / name).write_text(name)
+    _git(repo, 'add', '.')
+    _git(repo, 'commit', '-qm', 'more')
+    (repo / 'tracked.py').write_text('v2')
+    (repo / 'delete.py').unlink()
+    _git(repo, 'mv', 'rename.py', 'renamed.py')
+    (repo / 'new.py').write_text('new')
+    changes = runner.git_changes(repo)
+    assert changes['modified'] == ['tracked.py']
+    assert changes['deleted'] == ['delete.py', 'rename.py']
+    assert changes['renamed'] == [{'from': 'rename.py', 'to': 'renamed.py'}]
+    assert 'renamed.py' in changes['added']
+    assert changes['untracked'] == ['new.py']
+    assert not runner.git_changes(tmp_path / 'not-a-repo')['available']
+
+
+def test_change_state_distinguishes_missing_corrupt_unverified_and_verified_dirty(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path / 'repo')
+    baseline = tmp_path / 'latest-files.json'
+    monkeypatch.setattr(runner, 'fingerprints', lambda: ('fp', {'tracked.py': 'current'}))
+    state = runner.change_state(baseline_file=baseline, root=repo)
+    assert state['baseline_status'] == 'missing'
+    _, reason, _ = runner.resolve_changes(None, repo, baseline)
+    assert reason == '无有效历史基线，采用广泛增量范围'
+    baseline.write_text('{broken')
+    assert runner.change_state(baseline_file=baseline, root=repo)['baseline_status'] == 'corrupt'
+    baseline.write_text(json.dumps({'tracked.py': 'old'}))
+    state = runner.change_state(baseline_file=baseline, root=repo)
+    assert state['unverified'] == ['tracked.py']
+    baseline.write_text(json.dumps({'tracked.py': 'current'}))
+    state = runner.change_state(baseline_file=baseline, root=repo)
+    assert state['completely_unchanged'] and state['changed'] == []
+    selected, reason, _ = runner.resolve_changes(None, repo, baseline)
+    assert selected == [] and reason == '完全无变化，仅允许普通单测复用'
+    (repo / 'tracked.py').write_text('dirty-but-content-already-verified')
+    state = runner.change_state(baseline_file=baseline, root=repo)
+    assert state['git']['files'] == ['tracked.py'] and state['unverified'] == []
+    assert state['verified_uncommitted'] == ['tracked.py'] and state['changed'] == []
+    assert not state['completely_unchanged']
+    monkeypatch.setattr(runner, 'git_changes', lambda root: {'available': False, 'files': []})
+    selected, reason, _ = runner.resolve_changes(None, repo, baseline)
+    assert selected == ['backend/tests/conftest.py'] and 'Git 状态不可用' in reason
+
+
+def test_run_step_redacts_command_and_log(tmp_path):
+    command = [sys.executable, '-c',
+               "import sys; print('api_key=DUMMY_LOG_SECRET'); print('token=DUMMY_REASON_SECRET', file=sys.stderr); sys.exit(2)",
+               '--api-key', 'DUMMY_COMMAND_SECRET']
+    result = runner.run_step('redaction-probe', command, tmp_path, tmp_path)
+    log = tmp_path / 'redaction-probe.log'
+    rendered = json.dumps(result) + log.read_text()
+    assert all(secret not in rendered for secret in ('DUMMY_LOG_SECRET', 'DUMMY_REASON_SECRET', 'DUMMY_COMMAND_SECRET'))
+    assert result['exit_code'] == 2 and '<redacted>' in rendered
+
+
+def test_new_entrypoints_and_module_index_have_targeted_mappings():
+    mapping = json.loads((runner.ROOT / 'scripts/test-map.json').read_text())
+    for name in ('scripts/dev.sh', 'scripts/app.sh', 'scripts/redaction.py', 'scripts/task_state.py'):
+        assert mapping[name] == ['test_engineering_governance.py']
+    assert mapping['docs/module-index.md'] == ['test_engineering_governance.py']
+    assert mapping['frontend/index.html'] == ['unit']
+
+
+def test_cleanup_is_attached_to_current_result_and_summary(tmp_path):
+    result = {'run_id': 'cleanup-run', 'level': 'l1', 'status': 'passed', 'duration_seconds': 1.0,
+              'scope': {'backend_test_files': ['test_core.py']}, 'stats': {'tests': 1, 'skipped': 0},
+              'reuse': {}, 'not_run': {'backend': []}, 'failures': [], 'timings': {'backend': 1.0}}
+    path = tmp_path / 'result.json'
+    path.write_text(json.dumps(result))
+    runner.attach_cleanup(path, {'databases': 0, 'directories': 0, 'bytes': 0, 'kept': []})
+    saved = json.loads(path.read_text())
+    assert saved['cleanup_current']['databases'] == 0
+    assert '本次清理' in (tmp_path / 'summary.md').read_text()

@@ -1,12 +1,15 @@
 """Project-scoped PostgreSQL and scratch space lifecycle. No FORCE, no production paths."""
 import argparse
 import atexit
+import fcntl
 import json
 import os
 import re
 import shutil
 import sys
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
@@ -29,6 +32,41 @@ LEGACY_DB.update({'yanxu_migration_test_20261213', 'yanxu_phase1_migration_smoke
                   'yanxu_restore_test_20261213', 'yanxu_test'})
 TEMP_DB = re.compile(r'yanxu_(?:test|e2e(?:_p1|_p12)?|p(?:1|12)_(?:empty|clone[34]?|restore))_' + RUN_ID)
 MARKER = '.test-owner.json'
+HISTORY = VAR / 'test-runs/cleanup-history.jsonl'
+
+
+def cleanup_current(total):
+    return {'databases': total.get('databases', 0), 'directories': total.get('directories', 0),
+            'bytes': total.get('database_bytes', 0) + total.get('file_bytes', 0),
+            'kept': total.get('kept', [])}
+
+
+def record_cleanup(total):
+    current = cleanup_current(total)
+    if not current['databases'] and not current['directories'] and not current['kept']:
+        return
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    record = {'cleanup_id': uuid.uuid4().hex, 'at': datetime.now(timezone.utc).isoformat(), **current}
+    with HISTORY.with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with HISTORY.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def cleanup_history():
+    records = {}
+    if HISTORY.is_file():
+        for line in HISTORY.read_text(encoding='utf-8').splitlines():
+            try:
+                record = json.loads(line)
+                records[record['cleanup_id']] = record
+            except (ValueError, KeyError, json.JSONDecodeError):
+                continue
+    rows = list(records.values())
+    return {'databases': sum(row.get('databases', 0) for row in rows),
+            'directories': sum(row.get('directories', 0) for row in rows),
+            'bytes': sum(row.get('bytes', 0) for row in rows),
+            'records': len(rows)}
 
 
 def runtime_db(path):
@@ -181,6 +219,8 @@ def sweep(historical=False, dry=True):
                 for path in (VAR/name).glob('*/migration'):
                     if (path/'formal-0003.dump').is_file() and time.time()-path.stat().st_mtime>300:
                         remove(path)
+    if not dry:
+        record_cleanup(total)
     return total
 
 

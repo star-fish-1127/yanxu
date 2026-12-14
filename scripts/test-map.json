@@ -89,6 +89,21 @@
   "scripts/dev.py": [
     "test_engineering_governance.py"
   ],
+  "scripts/dev.sh": [
+    "test_engineering_governance.py"
+  ],
+  "scripts/app.sh": [
+    "test_engineering_governance.py"
+  ],
+  "scripts/redaction.py": [
+    "test_engineering_governance.py"
+  ],
+  "frontend/index.html": [
+    "unit"
+  ],
+  "docs/module-index.md": [
+    "test_engineering_governance.py"
+  ],
   "scripts/task_state.py": [
     "test_engineering_governance.py"
   ],

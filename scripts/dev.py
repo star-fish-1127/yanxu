@@ -13,6 +13,7 @@ RUNS = ROOT / 'var/test-runs/acceptance'
 BASELINE = RUNS / 'latest-files.json'
 sys.path.insert(0, str(ROOT / 'scripts'))
 import test_runner
+from redaction import redact, redact_text
 
 
 def read_json(path, default=None):
@@ -28,66 +29,32 @@ def results():
 
 
 def compact_result(row):
-    stats = row.get('stats', {})
-    resumed = row.get('resumed_steps', {})
+    metrics = test_runner.coverage_stats(row)
+    reuse = row.get('reuse', {})
+    reused_source = reuse.get('source_run') if reuse.get('used') else None
     return {
         'status': row.get('status'), 'run_id': row.get('run_id'),
         'duration_seconds': row.get('duration_seconds'),
-        'executed': stats.get('tests', 0),
-        'failed': stats.get('failures', 0) + stats.get('errors', 0),
-        'skipped': stats.get('skipped', 0),
-        'reused': int(bool(row.get('reuse', {}).get('used'))),
-        'reused_steps': len(resumed),
-        'retry_count': int(bool(resumed or row.get('continued_backend_files'))),
+        'actual_duration_seconds': None if reused_source else row.get('duration_seconds'),
+        **metrics,
+        'reused_source': reused_source,
         'timings': row.get('timings', {}),
+        'cleanup_current': row.get('cleanup_current', {'status': 'unavailable'}),
+        'token_usage': None,
         'evidence_path': str(RUNS / str(row.get('run_id'))),
-        'failures': row.get('failures', []),
+        'failures': redact(row.get('failures', [])),
     }
 
 
-def git_changes():
-    result = subprocess.run(['git', '-C', str(ROOT), 'status', '--porcelain=v1', '-z'],
-                            capture_output=True)
-    if result.returncode:
-        return {'available': False, 'added': [], 'modified': [], 'deleted': [], 'untracked': []}
-    entries = result.stdout.decode('utf-8', errors='replace').split('\0')
-    groups = {'added': [], 'modified': [], 'deleted': [], 'untracked': []}
-    index = 0
-    while index < len(entries) - 1:
-        entry = entries[index]
-        index += 1
-        if len(entry) < 4:
-            continue
-        code, name = entry[:2], entry[3:]
-        if code[0] in 'RC':
-            index += 1  # skip the rename/copy source
-        if code == '??':
-            groups['untracked'].append(name)
-        elif 'D' in code:
-            groups['deleted'].append(name)
-        elif 'A' in code:
-            groups['added'].append(name)
-        else:
-            groups['modified'].append(name)
-    return {'available': True, **groups}
-
-
 def unverified_changes():
-    baseline = read_json(BASELINE)
-    if baseline is None:
-        return {'available': False, 'changed': [], 'reason': '尚无已验证文件基线'}
-    hashes = test_runner.fingerprints()[1]
-    changed = sorted({name for name, value in hashes.items() if baseline.get(name) != value}
-                     | {name for name in baseline if name not in hashes})
-    return {'available': True, 'changed': changed}
+    state = test_runner.change_state(baseline_file=BASELINE)
+    return {'available': state['baseline_status'] == 'valid', 'changed': state['unverified'],
+            'baseline_status': state['baseline_status']}
 
 
 def effective_changes():
-    git = git_changes()
-    unverified = unverified_changes()
-    git_names = {name for key, values in git.items() if isinstance(values, list) for name in values}
-    changed = sorted(git_names | set(unverified['changed']))
-    return git, unverified, changed
+    state = test_runner.change_state(baseline_file=BASELINE)
+    return state, state['changed']
 
 
 def doctor():
@@ -134,10 +101,6 @@ def status():
             'migration': migration, 'git_branch': branch.stdout.strip(), 'tasks': task_counts}
 
 
-def redact(text):
-    return re.sub(r'(?i)(authorization|cookie|api[_-]?key|token|secret)(["\s:=]+)[^\s,"}]+', r'\1\2<redacted>', text)
-
-
 def errors():
     row = next((item for item in results() if item.get('status') == 'failed'), None)
     if not row:
@@ -148,7 +111,7 @@ def errors():
         first = failures[0]
         log = Path(first.get('log', ''))
         if log.is_file():
-            first['log_tail'] = redact('\n'.join(log.read_text(encoding='utf-8', errors='replace').splitlines()[-20:]))
+            first['log_tail'] = redact_text('\n'.join(log.read_text(encoding='utf-8', errors='replace').splitlines()[-20:]))
     return data
 
 
@@ -165,26 +128,21 @@ def verify(args):
     if completed.returncode == 0 and latest:
         return completed.returncode, compact_result(latest)
     output = {'status': 'failed', 'exit_code': completed.returncode,
-              'output_tail': redact('\n'.join((completed.stdout + completed.stderr).splitlines()[-20:]))}
+              'output_tail': redact_text('\n'.join((completed.stdout + completed.stderr).splitlines()[-20:]))}
     if latest and latest.get('status') == 'failed':
         output['evidence_path'] = str(RUNS / str(latest.get('run_id')))
     return completed.returncode or 1, output
 
 
 def summary():
-    row = results()[0] if results() else {}
-    data = compact_result(row) if row else {'status': 'not_run'}
-    cleanup_files = [ROOT / 'evidence/cleanup-resume-1214/cleanup.json',
-                     ROOT / 'evidence/cleanup-resume-1214/cleanup-final.json']
-    records = [read_json(path, {}) for path in cleanup_files]
-    data['resource_cleanup'] = {
-        'databases': sum(item.get('databases', 0) for item in records),
-        'directories': sum(item.get('directories', 0) for item in records),
-        'database_bytes': sum(item.get('database_bytes', 0) for item in records),
-        'file_bytes': sum(item.get('file_bytes', 0) for item in records),
-    }
-    data['token_usage'] = None
-    data['token_status'] = 'not_available'
+    import test_resources
+    rows = results()
+    data = compact_result(rows[0]) if rows else {'status': 'not_run', 'token_usage': None}
+    data['recent_levels'] = [{'level': row.get('level'), 'status': row.get('status'),
+                              'duration_seconds': row.get('duration_seconds'),
+                              'metrics': test_runner.coverage_stats(row)} for row in rows[:8]]
+    data['cleanup_history'] = test_resources.cleanup_history()
+    data['token_status'] = 'unavailable'
     return data
 
 
@@ -212,13 +170,16 @@ def main():
     elif args.command == 'status':
         data = status()
     elif args.command in ('changes', 'impact'):
-        git, unverified, changed = effective_changes()
+        state, _ = effective_changes()
         if args.command == 'changes':
-            data = {'git': git, 'unverified': unverified, 'effective_changed': changed}
+            data = {'git': state['git'], 'baseline_status': state['baseline_status'],
+                    'unverified': state['unverified'], 'verified_uncommitted': state['verified_uncommitted'],
+                    'effective_changed': state['changed'], 'completely_unchanged': state['completely_unchanged']}
         else:
-            selected = args.path or changed
+            selected, reason, _ = test_runner.resolve_changes(args.path)
             tests, browsers, frontend, broad = test_runner.select_incremental(selected)
-            data = {'changed': selected, 'backend_tests': sorted(test_runner.expand_tests(tests)),
+            data = {'changed': selected, 'selection_reason': reason,
+                    'backend_tests': sorted(test_runner.expand_tests(tests)),
                     'browsers': browsers, 'frontend': frontend, 'expanded_scope': broad}
     elif args.command == 'errors':
         data = errors(); code = int(data.get('status') == 'failed')
@@ -232,9 +193,9 @@ def main():
         completed = subprocess.run([str(ROOT / '.venv/bin/python'), str(ROOT / 'scripts/task_state.py')] + args.args)
         return completed.returncode
     if json_output:
-        print(json.dumps(data, ensure_ascii=False))
+        print(json.dumps(redact(data), ensure_ascii=False))
     else:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print(json.dumps(redact(data), ensure_ascii=False, indent=2))
     return code
 
 

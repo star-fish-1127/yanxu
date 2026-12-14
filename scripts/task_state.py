@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Local, atomic development-task checkpoints. No secrets or business data."""
+"""Local atomic task checkpoints with evidence validation and transactional writes."""
 import argparse
 import fcntl
 import hashlib
 import json
 import os
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY = ROOT / '.project'
 STATE = DIRECTORY / 'tasks.json'
 LOCK = DIRECTORY / 'tasks.lock'
+
+
+class TaskError(Exception):
+    pass
 
 
 def now():
@@ -28,20 +33,33 @@ def load():
             raise ValueError
         return data
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        raise SystemExit(f'任务状态损坏，请先人工检查 {STATE}: {exc}')
+        raise TaskError(f'任务状态损坏，请先人工检查 {STATE}: {exc}')
 
 
-def save(data):
-    DIRECTORY.mkdir(exist_ok=True)
+def save_unlocked(data):
+    temporary = STATE.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(temporary, STATE)
+
+
+@contextmanager
+def transaction():
+    DIRECTORY.mkdir(parents=True, exist_ok=True)
     with LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        temporary = STATE.with_suffix('.tmp')
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        os.replace(temporary, STATE)
+        try:
+            data = load()
+            yield data
+        except TaskError:
+            save_unlocked(data)
+            raise
+        else:
+            save_unlocked(data)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def fingerprint(files):
-    """Hash only declared inputs; an empty list means the runner's full source fingerprint."""
     if not files:
         import test_runner
         return test_runner.fingerprints()[0]
@@ -51,18 +69,14 @@ def fingerprint(files):
         try:
             path.relative_to(ROOT.parent)
         except ValueError:
-            raise SystemExit(f'任务输入超出投资工作区: {name}')
+            raise TaskError(f'任务输入超出投资工作区: {name}')
         digest.update(name.encode())
-        if path.is_file():
-            digest.update(path.read_bytes())
-        else:
-            digest.update(b'<missing>')
+        digest.update(path.read_bytes() if path.is_file() else b'<missing>')
     return digest.hexdigest()
 
 
 def commit():
-    result = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'],
-                            capture_output=True, text=True)
+    result = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else None
 
 
@@ -70,68 +84,128 @@ def get(data, task_id):
     try:
         return data['tasks'][task_id]
     except KeyError:
-        raise SystemExit(f'任务不存在: {task_id}')
+        raise TaskError(f'任务不存在: {task_id}')
 
 
-def start(args):
-    data = load()
-    if args.task_id in data['tasks']:
-        raise SystemExit(f'任务已存在，请使用 resume: {args.task_id}')
-    pending = list(dict.fromkeys(args.step))
-    task = {
-        'iteration': args.iteration, 'task_id': args.task_id, 'status': 'in_progress',
-        'completed_steps': {}, 'pending_steps': pending, 'blockers': [],
-        'modified_files': list(dict.fromkeys(args.file)),
-        'verification': {'result': 'not_run'}, 'evidence': None,
-        'git_commit': commit(), 'source_fingerprint': fingerprint(args.file),
-        'updated_at': now(),
-    }
-    data['tasks'][args.task_id] = task
-    save(data)
-    return task
-
-
-def transition(args):
-    data = load()
-    task = get(data, args.task_id)
-    action = args.action
-    if action == 'step':
-        if args.name not in task['pending_steps']:
-            raise SystemExit(f'步骤不在待执行列表: {args.name}')
-        task['pending_steps'].remove(args.name)
-        task['completed_steps'][args.name] = {'fingerprint': fingerprint(task['modified_files']), 'at': now()}
-        task['status'] = 'in_progress'
-    elif action == 'pause':
-        task['status'] = 'paused'
-    elif action == 'resume':
-        current = fingerprint(task['modified_files'])
-        valid, invalid = [], []
-        for name, record in task['completed_steps'].items():
-            (valid if record['fingerprint'] == current else invalid).append(name)
-        for name in invalid:
+def invalidate(task):
+    valid, invalid = [], []
+    for name, record in list(task['completed_steps'].items()):
+        files = record.get('files', task['modified_files'])
+        if record['fingerprint'] == fingerprint(files):
+            valid.append(name)
+        else:
+            invalid.append(name)
             del task['completed_steps'][name]
             if name not in task['pending_steps']:
                 task['pending_steps'].append(name)
-        task['source_fingerprint'] = current
+    task['invalidated_steps'] = invalid
+    task['invalidation_reasons'] = {name: '相关输入指纹已变化' for name in invalid}
+    task['resumed_steps'] = valid
+    task['source_fingerprint'] = fingerprint(task['modified_files'])
+    return valid, invalid
+
+
+def evidence_error(task, evidence):
+    if not evidence:
+        return '缺少验收证据'
+    path = (ROOT / evidence).resolve()
+    try:
+        path.relative_to(ROOT.parent)
+        if not path.is_file() or path.stat().st_size > 1024 * 1024:
+            return '验收证据文件不存在或过大'
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return '验收证据不可读取'
+    if data.get('status') != 'passed':
+        return '验收证据状态不是 passed'
+    if data.get('task_id') != task['task_id']:
+        return '验收证据属于其他任务'
+    if data.get('source_fingerprint') != fingerprint(task['modified_files']):
+        return '验收证据输入版本不匹配'
+    if not set(task['completed_steps']) <= set(data.get('covered_steps', [])):
+        return '验收证据未覆盖全部已完成步骤'
+    return None
+
+
+def start_unlocked(args, data):
+    if args.task_id in data['tasks']:
+        raise TaskError(f'任务已存在，请使用 resume: {args.task_id}')
+    files = list(dict.fromkeys(args.file))
+    data['tasks'][args.task_id] = {
+        'iteration': args.iteration, 'task_id': args.task_id, 'status': 'in_progress',
+        'completed_steps': {}, 'pending_steps': list(dict.fromkeys(args.step)), 'blockers': [],
+        'modified_files': files, 'verification': {'result': 'not_run'}, 'evidence': None,
+        'git_commit': commit(), 'source_fingerprint': fingerprint(files), 'updated_at': now(),
+    }
+    return data['tasks'][args.task_id]
+
+
+def transition_unlocked(args, data):
+    task = get(data, args.task_id)
+    action = args.action
+    if action == 'step':
+        if task['status'] != 'in_progress' or args.name not in task['pending_steps']:
+            raise TaskError(f'非法步骤完成: {args.name}')
+        files = list(dict.fromkeys(getattr(args, 'file', None) or task['modified_files']))
+        for name in files:
+            if name not in task['modified_files']:
+                task['modified_files'].append(name)
+        task['pending_steps'].remove(args.name)
+        task['completed_steps'][args.name] = {'fingerprint': fingerprint(files), 'files': files, 'at': now()}
+    elif action == 'pause':
+        if task['status'] != 'in_progress':
+            raise TaskError('仅进行中的任务可以暂停')
+        task['status'] = 'paused'
+    elif action == 'resume':
+        if task['status'] not in ('paused', 'failed', 'in_progress'):
+            raise TaskError('当前状态不能恢复')
+        _, invalid = invalidate(task)
         task['status'] = 'in_progress'
-        task['verification'] = {'result': 'not_run'} if invalid else task['verification']
-        task['resumed_steps'] = valid
-        task['invalidated_steps'] = invalid
+        if invalid:
+            task['verification'] = {'result': 'not_run'}
     elif action == 'complete':
+        _, invalid = invalidate(task)
         if task['pending_steps']:
-            raise SystemExit('仍有未完成步骤: ' + ','.join(task['pending_steps']))
-        task['status'] = 'completed'
-        task['verification'] = {'result': 'passed', 'at': now()}
-        task['evidence'] = args.evidence
+            task['status'] = 'in_progress'
+            task['verification'] = {'result': 'not_run'}
+            raise TaskError('仍有未完成或失效步骤: ' + ','.join(task['pending_steps']))
+        error = evidence_error(task, args.evidence)
+        if error:
+            task['status'] = 'developed'
+            task['verification'] = {'result': 'not_run' if error == '缺少验收证据' else 'invalid_evidence',
+                                    'reason': error}
+            raise TaskError(error)
+        else:
+            task['status'] = 'completed'
+            task['verification'] = {'result': 'passed', 'at': now()}
+            task['evidence'] = args.evidence
     elif action == 'fail':
+        if task['status'] == 'completed':
+            raise TaskError('已完成任务不能改为失败')
         task['status'] = 'failed'
         task['verification'] = {'result': 'failed', 'at': now()}
         if args.blocker:
             task['blockers'] = [args.blocker]
     task['updated_at'] = now()
     task['git_commit'] = commit()
-    save(data)
     return task
+
+
+def execute(args):
+    try:
+        with transaction() as data:
+            return start_unlocked(args, data) if args.action == 'start' else transition_unlocked(args, data)
+    except TaskError as exc:
+        raise SystemExit(str(exc))
+
+
+def start(args):
+    args.action = 'start'
+    return execute(args)
+
+
+def transition(args):
+    return execute(args)
 
 
 def main():
@@ -142,25 +216,23 @@ def main():
     start_parser.add_argument('--iteration', default='E0')
     start_parser.add_argument('--step', action='append', default=[])
     start_parser.add_argument('--file', action='append', default=[])
-    start_parser.set_defaults(handler=start)
     for name in ('pause', 'resume', 'complete', 'fail', 'step'):
         item = sub.add_parser(name, help=f'{name} a task')
         item.add_argument('task_id')
         if name == 'step':
             item.add_argument('name')
+            item.add_argument('--file', action='append', default=[])
         if name == 'complete':
             item.add_argument('--evidence')
         if name == 'fail':
             item.add_argument('--blocker')
-        item.set_defaults(handler=transition)
     status = sub.add_parser('status', help='Show one task or all local tasks')
     status.add_argument('task_id', nargs='?')
     args = parser.parse_args()
     if args.action == 'status':
-        data = load()
-        output = get(data, args.task_id) if args.task_id else data
+        output = get(load(), args.task_id) if args.task_id else load()
     else:
-        output = args.handler(args)
+        output = execute(args)
     print(json.dumps(output, ensure_ascii=False))
 
 

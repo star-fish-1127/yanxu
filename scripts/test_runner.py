@@ -25,10 +25,14 @@ import urllib.request
 from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from redaction import redact, redact_text
+
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / 'backend'
 FRONTEND = ROOT / 'frontend'
 OUT_ROOT = ROOT / 'var/test-runs/acceptance'
+RESULT_PATH = None
 MAP = json.loads((ROOT / 'scripts/test-map.json').read_text(encoding='utf-8'))
 SPECIAL = ['test_core.py', 'test_job_controls.py', 'test_review_controls.py',
            'test_phase1_recheck_fixes.py', 'test_phase2_finance.py',
@@ -66,7 +70,9 @@ def source_files():
             files.extend(p for p in base.rglob(pattern) if p.is_file() and '__pycache__' not in p.parts)
     files.extend(p for p in (ROOT / 'scripts').glob('test*') if p.is_file())
     files.extend(ROOT/'scripts'/n for n in ('phase12_e2e_server.py', 'phase12_migration_acceptance.py',
-                                           'dev.py', 'task_state.py', 'module_index.py', 'modules.json'))
+                                           'dev.py', 'dev.sh', 'app.sh', 'task_state.py', 'redaction.py',
+                                           'module_index.py', 'modules.json'))
+    files.extend(ROOT/name for name in ('frontend/index.html', 'docs/module-index.md'))
     # P1-02: everything that can move an acceptance verdict belongs in the fingerprint:
     # backend deps, frontend build/type configs, and the real frozen research samples.
     for name in ('backend/pytest.ini', 'backend/requirements.txt', 'backend/pyproject.toml',
@@ -105,14 +111,86 @@ def expand_tests(tests):
     return expanded
 
 
+def git_changes(root=ROOT):
+    result = subprocess.run(['git', '-C', str(root), 'status', '--porcelain=v1', '-z'],
+                            capture_output=True, timeout=5)
+    groups = {'added': [], 'modified': [], 'deleted': [], 'renamed': [], 'untracked': []}
+    if result.returncode:
+        return {'available': False, **groups, 'files': []}
+    entries = result.stdout.decode('utf-8', errors='replace').split('\0')
+    index = 0
+    while index < len(entries) - 1:
+        entry = entries[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        code, name = entry[:2], entry[3:]
+        if code[0] in 'RC':
+            old = entries[index]
+            index += 1
+            groups['renamed'].append({'from': old, 'to': name})
+            groups['deleted'].append(old)
+            groups['added'].append(name)
+        elif code == '??':
+            groups['untracked'].append(name)
+        elif 'D' in code:
+            groups['deleted'].append(name)
+        elif 'A' in code:
+            groups['added'].append(name)
+        else:
+            groups['modified'].append(name)
+    files = sorted({name for key, values in groups.items() if key != 'renamed' for name in values})
+    return {'available': True, **groups, 'files': files}
+
+
 def changed_from_git():
-    try:
-        result = subprocess.run(['git', '-C', str(ROOT), 'status', '--porcelain'], capture_output=True, text=True, timeout=5)
-        if result.returncode:
-            return None
-        return [line[3:].strip() for line in result.stdout.splitlines() if line.strip()]
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    return git_changes()['files']
+
+
+def change_state(hashes=None, baseline_file=None, root=ROOT):
+    """Single source of truth for Git, verified content and first-run state."""
+    hashes = hashes or fingerprints()[1]
+    path = baseline_file or OUT_ROOT / 'latest-files.json'
+    baseline, baseline_status = None, 'missing'
+    if path.is_file():
+        try:
+            candidate = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(candidate, dict):
+                baseline, baseline_status = candidate, 'valid'
+            else:
+                baseline_status = 'corrupt'
+        except (OSError, ValueError, json.JSONDecodeError):
+            baseline_status = 'corrupt'
+    git = git_changes(root)
+    if baseline is None:
+        return {'git': git, 'baseline': {}, 'baseline_status': baseline_status,
+                'unverified': [], 'verified_uncommitted': [], 'changed': git['files'],
+                'completely_unchanged': False}
+    unverified = sorted({name for name, value in hashes.items() if baseline.get(name) != value}
+                        | {name for name in baseline if name not in hashes})
+    verified = sorted(name for name in git['files']
+                      if name in hashes and baseline.get(name) == hashes[name])
+    pending_git = [name for name in git['files'] if name not in verified]
+    changed = sorted(set(unverified) | set(pending_git))
+    return {'git': git, 'baseline': baseline, 'baseline_status': baseline_status,
+            'unverified': unverified, 'verified_uncommitted': verified, 'changed': changed,
+            'completely_unchanged': git['available'] and not changed and not git['files']}
+
+
+def resolve_changes(explicit=None, root=ROOT, baseline_file=None):
+    state = change_state(baseline_file=baseline_file, root=root)
+    if explicit:
+        return list(explicit), '显式变更映射', state
+    if state['baseline_status'] != 'valid':
+        return ['backend/tests/conftest.py'], '无有效历史基线，采用广泛增量范围', state
+    if not state['git']['available']:
+        return ['backend/tests/conftest.py'], 'Git 状态不可用，采用广泛增量范围', state
+    reason = '与已验证内容基线及 Git 联合对比（含新增/修改/删除/重命名）'
+    if state['completely_unchanged']:
+        reason = '完全无变化，仅允许普通单测复用'
+    elif not state['changed'] and state['verified_uncommitted']:
+        reason = '已验证但未提交变化，无新增测试范围'
+    return state['changed'], reason, state
 
 
 def select_incremental(changed):
@@ -223,10 +301,11 @@ def find_reuse(level, tests, browsers, frontend, fingerprint):
 def run_step(name, command, cwd, log_dir, env=None):
     started = time.monotonic()
     log = log_dir / f'{name}.log'
-    with log.open('w', encoding='utf-8') as stream:
-        process = subprocess.run(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    process = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors='replace')
+    log.write_text(redact_text(process.stdout), encoding='utf-8')
     return {'name': name, 'exit_code': process.returncode, 'duration_seconds': round(time.monotonic() - started, 3),
-            'log': str(log), 'command': command}
+            'log': str(log), 'command': redact(command)}
 
 
 def junit_report(path):
@@ -271,9 +350,12 @@ def write_outputs(run_dir, result):
     (run_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     scope = result['scope']
     verdict = {'passed': '通过', 'reused': '复用通过证据', 'failed': '失败'}[result['status']]
+    metrics = result.get('metrics', coverage_stats(result))
     lines = [f"# 验收摘要 · {result['level']}", '',
              f"- 结论：**{verdict}**",
-             f"- 总耗时 {result['duration_seconds']:.2f}s，后端合计覆盖 {len(scope.get('backend_test_files', []))} 个文件、{result['stats'].get('tests', 0)} 用例（跳过 {result['stats'].get('skipped', 0)}）",
+             f"- 总耗时 {result['duration_seconds']:.2f}s，实际执行 {metrics['executed']}、复用 {metrics['reused']}、合计覆盖 {metrics['coverage']} 用例（失败 {metrics['failed']}、跳过 {metrics['skipped']}）",
+             f"- 步骤 {metrics['steps_total']}，续跑重试 {metrics['steps_retried']}；后端覆盖 {len(scope.get('backend_test_files', []))} 个文件",
+             f"- 本次清理：{result.get('cleanup_current', {'status': 'unavailable'})}；Token：unavailable",
              f"- 前端{'单测+构建' if scope.get('frontend_build') else ('单测' if scope.get('frontend') else '未执行')}，浏览器计划 {scope.get('browser_planned') or '无'} / 已检查 {scope.get('browser') or '无'}",
              f"- 迁移演练：{'已执行' if result.get('timings', {}).get('migration-rehearsal') is not None else '不在本级别计划内'}",
              f"- 变更选择：{result.get('selection_reason', '')}",
@@ -333,6 +415,36 @@ def step_key(name, hashes, plan):
     selected = {p: v for p, v in hashes.items() if relevant(p)}
     payload = [name, sorted(plan) if name == 'backend' else [], selected]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def coverage_stats(result):
+    stats = result.get('stats', {})
+    skipped = stats.get('skipped', 0)
+    executed = max(0, stats.get('tests', 0) - skipped)
+    reuse = result.get('reuse', {})
+    reused = reuse.get('reused_tests', 0) if reuse.get('used') else 0
+    if reuse.get('used') and not reused:
+        source = reuse.get('source_result')
+        if source and Path(source).is_file():
+            previous = json.loads(Path(source).read_text(encoding='utf-8'))
+            reused = previous.get('metrics', {}).get('coverage', previous.get('stats', {}).get('tests', 0))
+    return {'executed': executed, 'reused': reused, 'coverage': executed + reused,
+            'failed': stats.get('failures', 0) + stats.get('errors', 0), 'skipped': skipped,
+            'planned_files': len(result.get('scope', {}).get('planned_backend_tests', [])),
+            'selected_files': len(result.get('scope', {}).get('backend_test_files', [])),
+            'reused_files': len(result.get('reused_files', [])),
+            'not_run_files': len(result.get('not_run', {}).get('backend', [])),
+            'steps_total': len(result.get('timings', {})),
+            'steps_retried': len(result.get('resumed_steps', {})) + int('backend-retry' in result.get('timings', {}))}
+
+
+def attach_cleanup(path, cleaned):
+    if not path or not Path(path).is_file():
+        return
+    path = Path(path)
+    result = json.loads(path.read_text(encoding='utf-8'))
+    result['cleanup_current'] = cleaned
+    write_outputs(path.parent, result)
 
 
 def save_json(path, content):
@@ -511,6 +623,7 @@ def browser_e2e(logs, env):
 
 
 def main():
+    global RESULT_PATH
     parser = argparse.ArgumentParser()
     parser.add_argument('level', nargs='?', default='l2', choices=('l1', 'l2', 'l3', 'l4'))
     parser.add_argument('--changed', action='append', default=[], help='Changed path; repeatable')
@@ -519,27 +632,13 @@ def main():
     started_at = datetime.now(timezone.utc)
     started = time.monotonic()
     run_dir = OUT_ROOT / (started_at.strftime('%Y%m%dT%H%M%S%f') + '-' + args.level)
+    RESULT_PATH = run_dir / 'result.json'
     logs = run_dir / 'logs'
     logs.mkdir(parents=True, exist_ok=True)
     fingerprint, hashes = fingerprints()
     state_path = OUT_ROOT / 'latest-files.json'
-    baseline = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
-    # A dirty working tree may stay dirty across dozens of successful runs.
-    # Prefer the verified content baseline when available, including after commits.
-    changed = args.changed or (None if baseline else changed_from_git())
-    selection_reason = '显式变更映射'
-    if changed is None:
-        if baseline:
-            # Added, modified and deleted files are all changes (old behaviour missed deletions).
-            changed = sorted({name for name, value in hashes.items() if baseline.get(name) != value}
-                             | {name for name in baseline if name not in hashes})
-            selection_reason = '与上次已验证基线对比（含新增/修改/删除）'
-        else:
-            changed = ['backend/tests/conftest.py']
-            selection_reason = '无历史基线，扩大到广泛增量范围'
-    elif not args.changed:
-        changed = [name for name in changed if not name.startswith(('var/', 'evidence/'))]
-        selection_reason = 'Git 工作区变更映射'
+    changed, selection_reason, change_info = resolve_changes(args.changed)
+    baseline = change_info['baseline']
     tests, browsers, frontend, broad = select_incremental(changed)
     frontend_build = False
     if args.level == 'l1':
@@ -582,6 +681,7 @@ def main():
                       'timings': {}, 'stats': {'tests':0}, 'failures': [],
                       'not_run': {'backend': all_tests(),
                                   'frontend':True, 'browser':list(BROWSERS)}}
+            result['metrics'] = coverage_stats(result)
             write_outputs(run_dir, result)
             print(run_dir / 'summary.md')
             return 0
@@ -597,7 +697,7 @@ def main():
         progress.record(step)
         if step['exit_code']:
             tail = Path(step['log']).read_text(encoding='utf-8', errors='replace').splitlines()[-4:]
-            failures.append({'step': step['name'], 'reason': ' | '.join(tail)[:1600], 'log': step['log']})
+            failures.append({'step': step['name'], 'reason': redact_text(' | '.join(tail)[:1600]), 'log': step['log']})
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         futures = []
@@ -669,6 +769,7 @@ def main():
               'not_run': {'backend': sorted(set(all_tests()) - executed_files), 'frontend': not frontend,
                           'browser': sorted(set(browsers or BROWSERS) - set(executed_browsers))},
               'optimization': optimization, 'level_history': level_history()}
+    result['metrics'] = coverage_stats(result)
     write_outputs(run_dir, result)
     # P0-02: only advance the verified baseline over what this *passed* run really covered.
     if status == 'passed':
@@ -700,9 +801,16 @@ if __name__ == '__main__':
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit('已有验收正在运行，本次未重复启动。')
-        from test_resources import sweep
+        from test_resources import sweep, cleanup_current
         try:
-            raise SystemExit(main())
+            code = main()
         finally:
             if not {'-h', '--help'}.intersection(sys.argv):
-                sweep(dry=False)
+                try:
+                    cleaned = cleanup_current(sweep(dry=False))
+                except Exception as exc:
+                    cleaned = {'status': 'failed', 'error': redact_text(f'{type(exc).__name__}: {exc}')}
+                    attach_cleanup(RESULT_PATH, cleaned)
+                    raise
+                attach_cleanup(RESULT_PATH, cleaned)
+        raise SystemExit(code)

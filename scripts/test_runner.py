@@ -270,7 +270,7 @@ def build_plan(level='l2', explicit=None, no_reuse=False, root=ROOT, baseline_fi
             scope = latest.get('scope', {})
             tests = scope.get('planned_backend_tests', ['unit'])
             browsers = scope.get('browser_planned', scope.get('browser', []))
-            frontend = True
+            frontend = scope.get('frontend', frontend)
             reason = '同一指纹上次失败，保留失败范围并禁止复用更早通过证据'
     if not tests and not browsers and not frontend:
         tests = ['unit']
@@ -299,6 +299,20 @@ def previous_results():
         except (OSError, json.JSONDecodeError):
             pass
     return sorted(rows, key=lambda row: row.get('started_at', ''), reverse=True)
+
+
+def continued_retry_count(progress):
+    """Count attempts in the existing checkpoint chain; legacy gaps stay unknown."""
+    if progress.source is None:
+        return 0
+    try:
+        previous = json.loads((progress.source / 'result.json').read_text(encoding='utf-8'))
+        count = previous['retry_count']
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return None
+        return count + 1
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
 
 
 def find_reuse(level, tests, browsers, frontend, fingerprint):
@@ -453,10 +467,25 @@ def write_outputs(run_dir, result):
     (run_dir / 'summary.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
-def advance_baseline(baseline, hashes, verified):
+def advance_baseline(baseline, hashes, verified, full=False):
+    if full:
+        # A real L4 verifies every current file. Keep only deletion markers that were
+        # already verified or were covered by this run; never invent new tombstones.
+        deleted = {name for name in verified if name not in hashes}
+        deleted.update(name for name, value in baseline.items() if name not in hashes and value is None)
+        baseline.clear()
+        baseline.update(hashes)
+        baseline.update({name: None for name in deleted})
+        return baseline
     for name in verified:
         baseline[name] = hashes.get(name)  # None marks a verified deletion/rename old path.
     return baseline
+
+
+def update_baseline(level, status, baseline, hashes, verified):
+    if status != 'passed' or level == 'l1':
+        return baseline
+    return advance_baseline(baseline, hashes, verified, full=level == 'l4')
 
 
 def covered_changes(change_hashes, executed_files, executed_browsers, frontend_done, baseline):
@@ -525,6 +554,10 @@ def coverage_stats(result):
     verified = result.get('status') in ('passed', 'reused') and not failed and not skipped
     resumed = result.get('resumed_steps', {})
     timings = result.get('timings', {})
+    retries = result.get('retry_count', 'unavailable')
+    if retries is None or isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        retries = 'unavailable'
+    attempts = 0 if result.get('status') == 'reused' else retries + 1 if isinstance(retries, int) else 'unavailable'
     return {'executed': executed, 'reused': reused, 'coverage': executed + reused if verified else 0,
             'failed': failed, 'skipped': skipped,
             'planned_files': len(expand_tests(result.get('scope', {}).get('planned_backend_tests', []))),
@@ -534,7 +567,8 @@ def coverage_stats(result):
             'steps_total': len(timings),
             'steps_executed': len(result.get('executed_steps', timings)),
             'steps_reused': len(resumed),
-            'retry_count': int(bool(resumed or 'backend-retry' in timings)),
+            'attempt_count': attempts,
+            'retry_count': retries,
             'steps_retried': len(resumed) + int('backend-retry' in timings),
             'frontend_tests': None, 'browser_tests': None}
 
@@ -752,7 +786,7 @@ def main():
         reuse_stats, reused_evidence_files = reuse_measure(old, planned_files)
         result = {'run_id':run_dir.name, 'level': args.level.upper(), 'status': 'reused', 'started_at': started_at.isoformat(),
                   'duration_seconds': round(duration, 3), 'actual_duration_seconds': None,
-                  'fingerprint': fingerprint, 'changed_files': changed,
+                  'fingerprint': fingerprint, 'changed_files': changed, 'retry_count': 0,
                   'selection_reason': selection_reason, 'scope': {'planned_backend_tests':tests, 'backend_test_files':[], 'frontend':False,'browser':[]},
                   'reused_files': sorted(reused_evidence_files),
                   'reuse': {'used': True, 'source_run': old['run_id'],
@@ -771,6 +805,7 @@ def main():
     env['PYTHONUNBUFFERED'] = '1'
     steps, failures = [], []
     progress = Checkpoints(run_dir, args.level, hashes, planned_files, args.no_reuse)
+    retry_count = continued_retry_count(progress)
 
     def complete(step):
         if step['name'] == 'backend':
@@ -852,6 +887,7 @@ def main():
               'target_seconds': targets.get(args.level),
               'target_met': duration <= targets[args.level] if args.level in targets else None,
               'fingerprint': fingerprint, 'changed_files': changed, 'selection_reason': selection_reason,
+              'retry_count': retry_count,
               'scope': {'planned_backend_tests': tests, 'backend_tests': planned_files,
                         'backend_test_files': sorted(executed_files),
                         'frontend': frontend, 'frontend_build': frontend_build or bool(browsers),
@@ -867,19 +903,18 @@ def main():
               'optimization': optimization, 'level_history': level_history()}
     result['metrics'] = coverage_stats(result)
     write_outputs(run_dir, result)
-    # P0-02: only advance the verified baseline over what this *passed* run really covered.
+    # Only a passed run advances its actually covered scope; L1 never consumes changes.
+    verified = []
     if status == 'passed':
         verified = covered_changes(hashes, executed_files,
                                    set(executed_browsers), frontend, baseline)
         if not frontend_build:
             verified = [name for name in verified if not name.startswith('frontend/')]
+    baseline = update_baseline(args.level, status, baseline, hashes, verified)
+    if status == 'passed':
         if args.level == 'l1':
             print(run_dir / 'summary.md')
-            # A quick local check must not consume the next incremental change set.
             return 0
-        advance_baseline(baseline, hashes, verified)
-        if args.level == 'l4':
-            baseline = dict(hashes)  # A full real release run legitimately verifies everything.
         save_json(state_path, baseline)
     print(run_dir / 'summary.md')
     return 1 if failures else 0

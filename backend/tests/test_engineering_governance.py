@@ -336,6 +336,44 @@ def test_f01_source_invalidation_and_pure_document_evidence(tmp_path, monkeypatc
     assert result['status'] == 'completed' and result['verification']['result'] == 'passed'
 
 
+@pytest.mark.parametrize('case_id,xml,metrics,allowed', [
+    ('G01-01', '<testsuite tests="2" failures="0" errors="0" skipped="0"><testcase/><testcase/></testsuite>',
+     {'executed': 2, 'reused': 0, 'coverage': 2, 'failed': 0, 'skipped': 0}, True),
+    ('G01-02', '<testsuites tests="3" failures="0" errors="0" skipped="0"><testsuite tests="1" failures="0" errors="0" skipped="0"><testcase/></testsuite><testsuite tests="2" failures="0" errors="0" skipped="0"><testcase/><testcase/></testsuite></testsuites>',
+     {'executed': 3, 'reused': 0, 'coverage': 3, 'failed': 0, 'skipped': 0}, True),
+    ('G01-03', '<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0"><testcase/></testsuite><testsuite tests="1" failures="1" errors="0" skipped="0"><testcase><failure/></testcase></testsuite></testsuites>',
+     {'executed': 2, 'reused': 0, 'coverage': 2, 'failed': 0, 'skipped': 0}, False),
+    ('G01-04', '<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase><failure/></testcase></testsuite>',
+     {'executed': 1, 'reused': 0, 'coverage': 1, 'failed': 0, 'skipped': 0}, False),
+    ('G01-05', '<testsuite tests="1" failures="0" errors="1" skipped="0"><testcase><error/></testcase></testsuite>',
+     {'executed': 1, 'reused': 0, 'coverage': 1, 'failed': 0, 'skipped': 0}, False),
+    ('G01-06', '<testsuite tests="2" failures="0" errors="0" skipped="0"><testcase/></testsuite>',
+     {'executed': 1, 'reused': 0, 'coverage': 1, 'failed': 0, 'skipped': 0}, False),
+    ('G01-07', '<testsuites><testsuite tests="3" failures="0" errors="0" skipped="0"><testcase/><testsuite tests="2" failures="0" errors="0" skipped="0"><testcase/><testcase/></testsuite></testsuite></testsuites>',
+     {'executed': 3, 'reused': 0, 'coverage': 3, 'failed': 0, 'skipped': 0}, True),
+    ('G01-08-empty', '<testsuite tests="0" failures="0" errors="0" skipped="0"></testsuite>',
+     {'executed': 0, 'reused': 0, 'coverage': 0, 'failed': 0, 'skipped': 0}, False),
+    ('G01-08-skipped', '<testsuite tests="1" failures="0" errors="0" skipped="1"><testcase><skipped/></testcase></testsuite>',
+     {'executed': 0, 'reused': 1, 'coverage': 1, 'failed': 0, 'skipped': 1}, False),
+    ('G01-08-corrupt', '<testsuite', {'executed': 1, 'reused': 0, 'coverage': 1, 'failed': 0, 'skipped': 0}, False),
+])
+def test_g01_real_task_completion_validates_all_junit_cases(tmp_path, monkeypatch, case_id, xml, metrics, allowed):
+    root = tmp_path / 'investment-app'
+    task_paths(root, monkeypatch)
+    _f01_task(root, case_id)
+    evidence = Path(evidence_file(root, case_id))
+    data = json.loads(evidence.read_text())
+    data['metrics'] = metrics
+    evidence.write_text(json.dumps(data))
+    (evidence.parent / 'valid.xml').write_text(xml)
+    if allowed:
+        assert complete(case_id, str(evidence))['status'] == 'completed'
+    else:
+        with pytest.raises(SystemExit):
+            complete(case_id, str(evidence))
+        assert tasks.load()['tasks'][case_id]['status'] != 'completed'
+
+
 def test_f02_special_authentication_and_task_persistence_are_redacted(tmp_path, monkeypatch, capsys):
     assert 'abc+DUMMY' not in redaction.redact_text('Authorization: Bearer abc+DUMMY')
     basic = 'Authorization: Basic abc/DUMMY=='
@@ -392,8 +430,9 @@ def _f04_runtime(tmp_path, monkeypatch, frontend=False):
     return root, backend, out
 
 
-def _f04_run(out, monkeypatch):
-    monkeypatch.setattr(sys, 'argv', ['test_runner.py', 'l2'])
+def _f04_run(out, monkeypatch, fresh=False):
+    argv = ['test_runner.py', 'l2'] + (['--no-reuse'] if fresh else [])
+    monkeypatch.setattr(sys, 'argv', argv)
     code = runner.main()
     path = max(out.glob('*-l2'), key=lambda item: item.name) / 'result.json'
     return code, json.loads(path.read_text()), path.parent
@@ -475,3 +514,57 @@ def test_f04_partial_retry_preserves_raw_and_combined_reports(tmp_path, monkeypa
     assert runner.junit_measure(retried_dir / 'logs/backend.xml')[0]['tests'] == 40
     summary = dev.summary()
     assert (summary['executed'], summary['reused'], summary['coverage']) == (10, 30, 40)
+
+
+def test_g02_real_retry_chain_without_reusable_steps_and_new_task(tmp_path, monkeypatch):
+    _, backend, out = _f04_runtime(tmp_path, monkeypatch)
+    (backend / 'tests/test_sample.py').write_text(
+        'import pytest\nfrom pathlib import Path\n@pytest.mark.parametrize("n", range(40))\n'
+        'def test_ok(n): assert not Path("FAIL").exists()\n')
+    (backend / 'FAIL').write_text('fail twice')
+    code, first, _ = _f04_run(out, monkeypatch)
+    assert code == 1 and (first['metrics']['retry_count'], first['metrics']['attempt_count']) == (0, 1)
+    code, second, _ = _f04_run(out, monkeypatch)
+    assert code == 1 and (second['metrics']['retry_count'], second['metrics']['attempt_count']) == (1, 2)
+    assert first['metrics']['steps_reused'] == second['metrics']['steps_reused'] == 0
+    (backend / 'FAIL').unlink()
+    code, third, third_dir = _f04_run(out, monkeypatch)
+    assert code == 0 and (third['metrics']['retry_count'], third['metrics']['attempt_count']) == (2, 3)
+    assert third['metrics']['steps_reused'] == 0
+    assert '实际重试 2' in (third_dir / 'summary.md').read_text()
+    summary = dev.summary()
+    assert (summary['retry_count'], summary['attempt_count']) == (2, 3)
+    (backend / 'tests/test_extra.py').write_text(
+        'import pytest\n@pytest.mark.parametrize("n", range(5))\ndef test_extra(n): assert True\n')
+    monkeypatch.setattr(runner, 'UNIT_TEST_FILES', {'test_sample.py', 'test_extra.py'})
+    code, independent, _ = _f04_run(out, monkeypatch)
+    assert code == 0 and (independent['metrics']['retry_count'], independent['metrics']['attempt_count']) == (0, 1)
+
+
+def test_g02_forced_fresh_single_retry_and_legacy_unavailable(tmp_path, monkeypatch):
+    _, backend, out = _f04_runtime(tmp_path, monkeypatch)
+    (backend / 'tests/test_sample.py').write_text(
+        'import pytest\nfrom pathlib import Path\n@pytest.mark.parametrize("n", range(40))\n'
+        'def test_ok(n): assert not Path("FAIL").exists()\n')
+    (backend / 'FAIL').write_text('fail')
+    code, first, _ = _f04_run(out, monkeypatch)
+    assert code == 1 and first['metrics']['retry_count'] == 0
+    code, fresh, _ = _f04_run(out, monkeypatch, fresh=True)
+    assert code == 1 and (fresh['metrics']['retry_count'], fresh['metrics']['attempt_count']) == (0, 1)
+    (backend / 'FAIL').unlink()
+    code, retried, retried_dir = _f04_run(out, monkeypatch)
+    assert code == 0 and (retried['metrics']['retry_count'], retried['metrics']['attempt_count']) == (1, 2)
+    assert '实际重试 1' in (retried_dir / 'summary.md').read_text()
+    (backend / 'tests/test_extra.py').write_text('def test_extra(): assert True\n')
+    monkeypatch.setattr(runner, 'UNIT_TEST_FILES', {'test_sample.py', 'test_extra.py'})
+    (backend / 'FAIL').write_text('legacy failure')
+    code, legacy, legacy_dir = _f04_run(out, monkeypatch)
+    assert code == 1 and legacy['metrics']['retry_count'] == 0
+    legacy_data = json.loads((legacy_dir / 'result.json').read_text())
+    legacy_data.pop('retry_count')
+    (legacy_dir / 'result.json').write_text(json.dumps(legacy_data))
+    code, unknown, unknown_dir = _f04_run(out, monkeypatch)
+    assert code == 1 and unknown['metrics']['retry_count'] == 'unavailable'
+    assert unknown['metrics']['attempt_count'] == 'unavailable'
+    assert '实际重试 unavailable' in (unknown_dir / 'summary.md').read_text()
+    assert dev.summary()['retry_count'] == 'unavailable'

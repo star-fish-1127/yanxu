@@ -359,3 +359,59 @@ def test_f03_first_run_and_no_change_final_plan(tmp_path, monkeypatch):
     assert plan['backend_tests'] == sorted(runner.UNIT_TEST_FILES)
     assert plan['reusable_backend_tests'] == plan['backend_tests']
     assert plan['reuse_candidate']['run_id'] == 'valid-old'
+
+
+def test_g03_l4_baseline_preserves_only_verified_deletions_and_renames(tmp_path):
+    repo = _git_repo(tmp_path / 'delete-l4-repo')
+    target = repo / FINANCE
+    target.parent.mkdir(parents=True)
+    target.write_text('v1')
+    _git(repo, 'add', '.')
+    _git(repo, 'commit', '-qm', 'finance')
+    target.unlink()
+    baseline_path = tmp_path / 'l4-delete.json'
+    baseline_path.write_text(json.dumps({FINANCE: 'old'}))
+    assert runner.change_state({}, baseline_path, repo)['changed'] == [FINANCE]
+    unverified_path = tmp_path / 'l4-unverified.json'
+    unverified = runner.update_baseline('l4', 'passed', {FINANCE: 'old'}, {}, [])
+    unverified_path.write_text(json.dumps(unverified))
+    assert FINANCE not in unverified and runner.change_state({}, unverified_path, repo)['changed'] == [FINANCE]
+
+    baseline = {FINANCE: 'old'}
+    runner.update_baseline('l4', 'passed', baseline, {}, [FINANCE])
+    assert baseline[FINANCE] is None
+    preserved = dict(baseline)
+    runner.update_baseline('l4', 'passed', preserved, {'backend/app/current.py': 'hash'}, ['backend/app/current.py'])
+    assert preserved[FINANCE] is None
+    baseline_path.write_text(json.dumps(baseline))
+    repeated = runner.change_state({}, baseline_path, repo)
+    assert repeated['changed'] == [] and repeated['verified_uncommitted'] == [FINANCE]
+    target.write_text('restored')
+    assert runner.change_state({FINANCE: 'restored'}, baseline_path, repo)['changed'] == [FINANCE]
+    runner.update_baseline('l4', 'passed', baseline, {FINANCE: 'restored'}, [FINANCE])
+    baseline_path.write_text(json.dumps(baseline))
+    target.write_text('modified')
+    added = repo / 'backend/app/added.py'
+    added.write_text('new')
+    changed = runner.change_state({FINANCE: 'modified', 'backend/app/added.py': 'added'}, baseline_path, repo)
+    assert set(changed['changed']) == {FINANCE, 'backend/app/added.py'}
+
+    rename_repo = _git_repo(tmp_path / 'rename-l4-repo')
+    old, new = 'backend/app/old.py', 'backend/app/new.py'
+    (rename_repo / old).parent.mkdir(parents=True)
+    (rename_repo / old).write_text('v1')
+    _git(rename_repo, 'add', '.')
+    _git(rename_repo, 'commit', '-qm', 'old')
+    _git(rename_repo, 'mv', old, new)
+    rename_baseline = {old: 'old-hash'}
+    runner.update_baseline('l4', 'passed', rename_baseline, {new: 'new-hash'}, [old, new])
+    assert rename_baseline[old] is None and rename_baseline[new] == 'new-hash'
+    rename_path = tmp_path / 'l4-rename.json'
+    rename_path.write_text(json.dumps(rename_baseline))
+    repeated = runner.change_state({new: 'new-hash'}, rename_path, rename_repo)
+    assert repeated['changed'] == [] and set(repeated['verified_uncommitted']) == {old, new}
+
+    for level, status in [('l4', 'failed'), ('l1', 'passed')]:
+        unchanged = {FINANCE: 'old'}
+        runner.update_baseline(level, status, unchanged, {}, [FINANCE])
+        assert unchanged == {FINANCE: 'old'}

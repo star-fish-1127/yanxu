@@ -111,17 +111,45 @@ def invalidate(task):
 def junit_evidence(path):
     try:
         root = ET.parse(path).getroot()
-        suite = root if root.tag == 'testsuite' else root.find('testsuite')
-        if suite is None:
+        if root.tag not in ('testsuite', 'testsuites'):
             return None, 'JUnit 缺少 testsuite'
-        stats = {}
-        for name in ('tests', 'failures', 'errors', 'skipped'):
-            if name not in suite.attrib:
-                return None, f'JUnit 缺少统计字段 {name}'
-            stats[name] = int(suite.attrib[name])
-            if stats[name] < 0:
-                raise ValueError
-        return stats, None
+        suites = list(root.iter('testsuite'))
+        if not suites:
+            return None, 'JUnit 缺少 testsuite'
+
+        def actual_cases(node):
+            cases = list(node.iter('testcase'))
+            return {name: len(cases) if name == 'tests' else sum(case.find(tag) is not None for case in cases)
+                    for name, tag in (('tests', ''), ('failures', 'failure'), ('errors', 'error'), ('skipped', 'skipped'))}
+
+        def declared_stats(node, required):
+            stats = {}
+            for name in ('tests', 'failures', 'errors', 'skipped'):
+                if name not in node.attrib:
+                    if required:
+                        return None, f'JUnit 缺少统计字段 {name}'
+                    continue
+                stats[name] = int(node.attrib[name])
+                if stats[name] < 0:
+                    raise ValueError
+            return stats, None
+
+        # Validate every suite against its own subtree. The final aggregate walks each
+        # testcase once, so nested parent/child declarations cannot double-count it.
+        for suite in suites:
+            declared, error = declared_stats(suite, True)
+            if error:
+                return None, error
+            if declared != actual_cases(suite):
+                return None, 'JUnit 声明统计与实际 testcase 不一致'
+        if root.tag == 'testsuites':
+            declared, error = declared_stats(root, False)
+            if error:
+                return None, error
+            actual = actual_cases(root)
+            if any(declared[name] != actual[name] for name in declared):
+                return None, 'JUnit 汇总声明与实际 testcase 不一致'
+        return actual_cases(root), None
     except (OSError, ValueError, ET.ParseError):
         return None, 'JUnit 不存在、不可读取或格式无效'
 

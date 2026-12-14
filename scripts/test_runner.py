@@ -37,8 +37,8 @@ SPECIAL = ['test_core.py', 'test_job_controls.py', 'test_review_controls.py',
            'test_round3_workflows.py', 'test_round3_concurrency.py', 'test_round3_regressions.py',
            'test_round3_report_adapters.py', 'test_simulation_drivers.py']
 UNIT_TEST_FILES = {'test_acceptance_runner.py', 'test_comparison_basis.py', 'test_round2_controls.py',
-                   'test_round3_units.py', 'test_simulation_drivers.py'}
-BROAD = ['test_acceptance_runner.py', 'test_comparison_basis.py', 'test_core.py', 'test_job_controls.py', 'test_phase1_recheck_fixes.py',
+                   'test_round3_units.py', 'test_simulation_drivers.py', 'test_engineering_governance.py'}
+BROAD = ['test_acceptance_runner.py', 'test_engineering_governance.py', 'test_comparison_basis.py', 'test_core.py', 'test_job_controls.py', 'test_phase1_recheck_fixes.py',
          'test_phase2_finance.py', 'test_phase12_joint.py', 'test_phase12_remediation.py', 'test_recheck_1214.py',
          'test_review_1214.py',
          'test_review_controls.py', 'test_round2_acceptance.py', 'test_round2_controls.py', 'test_round3_units.py',
@@ -65,7 +65,8 @@ def source_files():
         for pattern in patterns:
             files.extend(p for p in base.rglob(pattern) if p.is_file() and '__pycache__' not in p.parts)
     files.extend(p for p in (ROOT / 'scripts').glob('test*') if p.is_file())
-    files.extend(ROOT/'scripts'/n for n in ('phase12_e2e_server.py', 'phase12_migration_acceptance.py'))
+    files.extend(ROOT/'scripts'/n for n in ('phase12_e2e_server.py', 'phase12_migration_acceptance.py',
+                                           'dev.py', 'task_state.py', 'module_index.py', 'modules.json'))
     # P1-02: everything that can move an acceptance verdict belongs in the fingerprint:
     # backend deps, frontend build/type configs, and the real frozen research samples.
     for name in ('backend/pytest.ini', 'backend/requirements.txt', 'backend/pyproject.toml',

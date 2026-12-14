@@ -89,7 +89,7 @@ def post(client: TestClient, url: str, json: dict, **kwargs):
     return client.post(url, json=json, headers=headers, **kwargs)
 
 
-UNIT_FILES = {"test_acceptance_runner.py", "test_comparison_basis.py", "test_round2_controls.py", "test_round3_units.py", "test_simulation_drivers.py"}
+UNIT_FILES = {"test_acceptance_runner.py", "test_comparison_basis.py", "test_round2_controls.py", "test_round3_units.py", "test_simulation_drivers.py", "test_engineering_governance.py"}
 MODEL_FILES = {"test_phase1_snapshots.py", "test_phase12_remediation.py", "test_recheck_1214.py",
                "test_round2_integration.py", "test_round3_simulations.py", "test_round3_workflows.py",
                "test_skill_integration.py", "test_simulation_parity.py"}

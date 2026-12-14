@@ -79,8 +79,8 @@ def test_p0_02_deleted_file_is_a_change_and_can_be_cleared_after_its_scope_runs(
     finance_files = set(runner.expand_tests(runner.select_incremental([FINANCE])[0]))
     covered = runner.covered_changes(hashes, finance_files, set(), True, baseline)
     assert FINANCE in covered  # deleted finance change is covered once its scope really ran
-    baseline = {name: value for name, value in baseline.items() if name not in covered or name in hashes}
-    assert FINANCE not in baseline and 'frontend/src/App.vue' in baseline
+    baseline = runner.advance_baseline(baseline, hashes, covered)
+    assert baseline[FINANCE] is None and 'frontend/src/App.vue' in baseline
 
 
 def test_p1_02_release_never_reuses_and_fingerprint_contains_real_inputs(monkeypatch):
@@ -305,3 +305,57 @@ def test_cleanup_is_attached_to_current_result_and_summary(tmp_path):
     saved = json.loads(path.read_text())
     assert saved['cleanup_current']['databases'] == 0
     assert '本次清理' in (tmp_path / 'summary.md').read_text()
+
+
+def test_f03_verified_delete_and_rename_do_not_repeat_but_restore_retriggers(tmp_path):
+    repo = _git_repo(tmp_path / 'delete-repo')
+    target = repo / FINANCE
+    target.parent.mkdir(parents=True)
+    target.write_text('v1')
+    _git(repo, 'add', '.')
+    _git(repo, 'commit', '-qm', 'finance')
+    baseline = {FINANCE: 'old'}
+    baseline_path = tmp_path / 'delete-baseline.json'
+    baseline_path.write_text(json.dumps(baseline))
+    target.unlink()
+    first = runner.change_state({}, baseline_path, repo)
+    assert first['changed'] == [FINANCE]
+    runner.advance_baseline(baseline, {}, [FINANCE])
+    baseline_path.write_text(json.dumps(baseline))
+    second = runner.change_state({}, baseline_path, repo)
+    assert second['changed'] == [] and second['verified_uncommitted'] == [FINANCE]
+    target.write_text('restored')
+    restored = runner.change_state({FINANCE: 'restored'}, baseline_path, repo)
+    assert restored['changed'] == [FINANCE]
+
+    rename_repo = _git_repo(tmp_path / 'rename-repo')
+    old, new = 'backend/app/old.py', 'backend/app/new.py'
+    (rename_repo / old).parent.mkdir(parents=True)
+    (rename_repo / old).write_text('v1')
+    _git(rename_repo, 'add', '.')
+    _git(rename_repo, 'commit', '-qm', 'old')
+    _git(rename_repo, 'mv', old, new)
+    rename_baseline = {old: 'old-hash'}
+    rename_baseline_path = tmp_path / 'rename-baseline.json'
+    rename_baseline_path.write_text(json.dumps(rename_baseline))
+    renamed = runner.change_state({new: 'new-hash'}, rename_baseline_path, rename_repo)
+    assert set(renamed['changed']) == {old, new}
+    runner.advance_baseline(rename_baseline, {new: 'new-hash'}, [old, new])
+    rename_baseline_path.write_text(json.dumps(rename_baseline))
+    repeated = runner.change_state({new: 'new-hash'}, rename_baseline_path, rename_repo)
+    assert repeated['changed'] == [] and set(repeated['verified_uncommitted']) == {old, new}
+
+
+def test_f03_first_run_and_no_change_final_plan(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path / 'repo')
+    monkeypatch.setattr(runner, 'fingerprints', lambda: ('fp', {}))
+    monkeypatch.setattr(runner, 'previous_results', lambda: [])
+    first = runner.build_plan('l2', root=repo, baseline_file=tmp_path / 'missing.json')
+    assert first['expanded_scope'] and 'test_engineering_governance.py' in first['backend_tests']
+    monkeypatch.setattr(runner, 'resolve_changes', lambda *a, **k: ([], '无变化', {
+        'baseline': {}, 'baseline_status': 'valid', 'git': {'available': True, 'files': []}}))
+    monkeypatch.setattr(runner, 'find_reuse', lambda *a: {'run_id': 'valid-old'})
+    plan = runner.build_plan('l2')
+    assert plan['backend_tests'] == sorted(runner.UNIT_TEST_FILES)
+    assert plan['reusable_backend_tests'] == plan['backend_tests']
+    assert plan['reuse_candidate']['run_id'] == 'valid-old'

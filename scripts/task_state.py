@@ -6,9 +6,12 @@ import hashlib
 import json
 import os
 import subprocess
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+from redaction import redact, redact_text
 
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY = ROOT / '.project'
@@ -38,7 +41,7 @@ def load():
 
 def save_unlocked(data):
     temporary = STATE.with_suffix('.tmp')
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.write_text(json.dumps(redact(data), ensure_ascii=False, indent=2), encoding='utf-8')
     os.replace(temporary, STATE)
 
 
@@ -105,6 +108,58 @@ def invalidate(task):
     return valid, invalid
 
 
+def junit_evidence(path):
+    try:
+        root = ET.parse(path).getroot()
+        suite = root if root.tag == 'testsuite' else root.find('testsuite')
+        if suite is None:
+            return None, 'JUnit 缺少 testsuite'
+        stats = {}
+        for name in ('tests', 'failures', 'errors', 'skipped'):
+            if name not in suite.attrib:
+                return None, f'JUnit 缺少统计字段 {name}'
+            stats[name] = int(suite.attrib[name])
+            if stats[name] < 0:
+                raise ValueError
+        return stats, None
+    except (OSError, ValueError, ET.ParseError):
+        return None, 'JUnit 不存在、不可读取或格式无效'
+
+
+def automation_evidence_error(evidence_path, data):
+    metrics = data.get('metrics')
+    if not isinstance(metrics, dict):
+        return '自动化测试证据缺少 metrics'
+    required = {'executed', 'reused', 'coverage', 'failed', 'skipped'}
+    if not required <= set(metrics):
+        return '自动化测试证据缺少关键统计字段'
+    if any(isinstance(metrics.get(name), bool) or not isinstance(metrics.get(name), int) or metrics[name] < 0
+           for name in required):
+        return '自动化测试统计必须是非负整数'
+    if metrics['failed'] or metrics.get('errors', 0):
+        return '通过摘要仍声明失败或错误'
+    if metrics['coverage'] <= 0 or metrics['executed'] + metrics['reused'] != metrics['coverage']:
+        return '自动化测试覆盖统计自相矛盾'
+    declared = data.get('junit')
+    if not isinstance(declared, str) or not declared.strip():
+        return '自动化测试证据缺少 JUnit 关联'
+    junit = (evidence_path.parent / declared).resolve()
+    try:
+        junit.relative_to(evidence_path.parent.resolve())
+    except ValueError:
+        return 'JUnit 路径超出允许的证据目录'
+    stats, error = junit_evidence(junit)
+    if error:
+        return error
+    if stats['failures'] or stats['errors']:
+        return 'JUnit 实际存在失败或错误'
+    if stats['tests'] <= 0 or stats['tests'] == stats['skipped']:
+        return '必须执行的测试全部跳过或零覆盖'
+    if (metrics['coverage'], metrics['failed'], metrics['skipped']) != (stats['tests'], stats['failures'] + stats['errors'], stats['skipped']):
+        return '摘要统计与实际 JUnit 不一致'
+    return None
+
+
 def evidence_error(task, evidence):
     if not evidence:
         return '缺少验收证据'
@@ -124,7 +179,12 @@ def evidence_error(task, evidence):
         return '验收证据输入版本不匹配'
     if not set(task['completed_steps']) <= set(data.get('covered_steps', [])):
         return '验收证据未覆盖全部已完成步骤'
-    return None
+    if 'metrics' in data or 'junit' in data:
+        return automation_evidence_error(path, data)
+    document_steps = {'document', 'docs', 'documentation'}
+    if not task['completed_steps'] or not set(task['completed_steps']) <= document_steps:
+        return '非文档任务缺少自动化测试统计与 JUnit'
+    return None  # Pure documentation/manual evidence does not require JUnit.
 
 
 def start_unlocked(args, data):
@@ -185,7 +245,7 @@ def transition_unlocked(args, data):
         task['status'] = 'failed'
         task['verification'] = {'result': 'failed', 'at': now()}
         if args.blocker:
-            task['blockers'] = [args.blocker]
+            task['blockers'] = [redact_text(args.blocker)]
     task['updated_at'] = now()
     task['git_commit'] = commit()
     return task
@@ -233,7 +293,7 @@ def main():
         output = get(load(), args.task_id) if args.task_id else load()
     else:
         output = execute(args)
-    print(json.dumps(output, ensure_ascii=False))
+    print(json.dumps(redact(output), ensure_ascii=False))
 
 
 if __name__ == '__main__':

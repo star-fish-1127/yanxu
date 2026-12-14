@@ -4,7 +4,7 @@ import re
 SENSITIVE = r'(?:api[_-]?key|access_token|refresh_token|em_api_key|password|secret|token|authorization|cookie|set-cookie)'
 ASSIGNMENT = re.compile(
     r'(?i)(["\']?' + SENSITIVE + r'["\']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}"\']+)')
-AUTHORIZATION = re.compile(r'(?i)(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)[^\s,;"\'}+]+')
+AUTHORIZATION = re.compile(r'(?i)(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+')
 COOKIE = re.compile(r'(?i)(\b(?:Set-)?Cookie\s*:\s*)[^\r\n]+')
 CLI_SECRET = re.compile(r'(?i)((?:--(?:api[_-]?key|access_token|refresh_token|password|secret|token))\s+)[^\s]+')
 CLI_OPTION = re.compile(r'(?i)^--(?:api[_-]?key|access_token|refresh_token|password|secret|token)$')

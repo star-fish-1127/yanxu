@@ -149,7 +149,7 @@ def changed_from_git():
 
 def change_state(hashes=None, baseline_file=None, root=ROOT):
     """Single source of truth for Git, verified content and first-run state."""
-    hashes = hashes or fingerprints()[1]
+    hashes = fingerprints()[1] if hashes is None else hashes
     path = baseline_file or OUT_ROOT / 'latest-files.json'
     baseline, baseline_status = None, 'missing'
     if path.is_file():
@@ -167,9 +167,11 @@ def change_state(hashes=None, baseline_file=None, root=ROOT):
                 'unverified': [], 'verified_uncommitted': [], 'changed': git['files'],
                 'completely_unchanged': False}
     unverified = sorted({name for name, value in hashes.items() if baseline.get(name) != value}
-                        | {name for name in baseline if name not in hashes})
+                        | {name for name, value in baseline.items()
+                           if name not in hashes and value is not None})
     verified = sorted(name for name in git['files']
-                      if name in hashes and baseline.get(name) == hashes[name])
+                      if (name in hashes and baseline.get(name) == hashes[name])
+                      or (name not in hashes and name in baseline and baseline[name] is None))
     pending_git = [name for name in git['files'] if name not in verified]
     changed = sorted(set(unverified) | set(pending_git))
     return {'git': git, 'baseline': baseline, 'baseline_status': baseline_status,
@@ -242,6 +244,49 @@ def select_incremental(changed):
     if tests or browsers:
         frontend = True
     return sorted(tests), sorted(browsers), frontend, broad
+
+
+def build_plan(level='l2', explicit=None, no_reuse=False, root=ROOT, baseline_file=None):
+    """Single final plan used by impact and the real execution entry."""
+    changed, reason, change_info = resolve_changes(explicit, root, baseline_file)
+    tests, browsers, frontend, broad = select_incremental(changed)
+    frontend_build = False
+    if level == 'l1':
+        tests, browsers, frontend = ['unit'], [], True
+        reason = 'L1 纯单元测试'
+    elif level == 'l3':
+        tests, browsers = SPECIAL, ['research', 'snapshot', 'forms', 'finance', 'e2e']
+        frontend, frontend_build = True, True
+        reason = 'L3 整改专项 + 构建 + 真实浏览器联动 + 存量补录端到端'
+    elif level == 'l4':
+        tests, browsers = all_tests(), ['research', 'snapshot', 'forms', 'finance', 'e2e']
+        frontend, frontend_build = True, True
+        reason = 'L4 全量后端 + 前端 + 浏览器 + 存量E2E + 迁移演练'
+    if level == 'l2' and not explicit and not changed:
+        fingerprint = fingerprints()[0]
+        latest = next((row for row in previous_results() if row.get('level') == 'L2'
+                       and row.get('fingerprint') == fingerprint), None)
+        if latest and latest.get('status') == 'failed':
+            scope = latest.get('scope', {})
+            tests = scope.get('planned_backend_tests', ['unit'])
+            browsers = scope.get('browser_planned', scope.get('browser', []))
+            frontend = True
+            reason = '同一指纹上次失败，保留失败范围并禁止复用更早通过证据'
+    if not tests and not browsers and not frontend:
+        tests = ['unit']
+        reason += '；无业务代码变化，仅执行快速单元测试'
+    frontend_build = frontend_build or bool(browsers) or any(
+        path.removeprefix('investment-app/').startswith('frontend/') for path in changed) and level == 'l2'
+    planned_files = sorted(expand_tests(tests))
+    candidate = None
+    if not no_reuse and (level == 'l1' or not changed):
+        candidate = find_reuse(level, tests, browsers, frontend, fingerprints()[0])
+    return {'level': level, 'changed': changed, 'selection_reason': reason,
+            'planned_backend_tests': tests, 'backend_tests': planned_files,
+            'browsers': list(browsers), 'frontend': frontend, 'frontend_build': frontend_build,
+            'expanded_scope': broad, 'reuse_candidate': candidate,
+            'reusable_backend_tests': planned_files if candidate else [],
+            'change_info': change_info}
 
 
 def previous_results():
@@ -330,6 +375,32 @@ def junit_report(path):
     return stats, files
 
 
+def junit_measure(path, requested=None):
+    """Count real cases, optionally limited to the currently requested modules."""
+    stats = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+    files = set()
+    try:
+        cases = list(ET.parse(path).iter('testcase'))
+    except (OSError, ET.ParseError):
+        return stats, files
+    for case in cases:
+        classname = case.get('classname', '')
+        if not classname.startswith('tests.'):
+            continue
+        module = classname.split('.', 2)[1] + '.py'
+        if requested is not None and module not in requested:
+            continue
+        files.add(module)
+        stats['tests'] += 1
+        for key, tag in (('failures', 'failure'), ('errors', 'error'), ('skipped', 'skipped')):
+            stats[key] += int(case.find(tag) is not None)
+    return stats, files
+
+
+def reuse_measure(row, requested):
+    return junit_measure(OUT_ROOT / row['run_id'] / 'logs/backend.xml', set(requested))
+
+
 def level_history():
     history = {}
     for row in previous_results():
@@ -354,8 +425,8 @@ def write_outputs(run_dir, result):
     lines = [f"# 验收摘要 · {result['level']}", '',
              f"- 结论：**{verdict}**",
              f"- 总耗时 {result['duration_seconds']:.2f}s，实际执行 {metrics['executed']}、复用 {metrics['reused']}、合计覆盖 {metrics['coverage']} 用例（失败 {metrics['failed']}、跳过 {metrics['skipped']}）",
-             f"- 步骤 {metrics['steps_total']}，续跑重试 {metrics['steps_retried']}；后端覆盖 {len(scope.get('backend_test_files', []))} 个文件",
-             f"- 本次清理：{result.get('cleanup_current', {'status': 'unavailable'})}；Token：unavailable",
+             f"- 实际步骤 {metrics['steps_executed']}，续跑复用步骤 {metrics['steps_reused']}，实际重试 {metrics['retry_count']}；后端覆盖 {len(scope.get('backend_test_files', []))} 个文件",
+             f"- 本次清理：{result.get('cleanup_current', {'status': 'unavailable'})}；前端/浏览器用例数及 Token：unavailable",
              f"- 前端{'单测+构建' if scope.get('frontend_build') else ('单测' if scope.get('frontend') else '未执行')}，浏览器计划 {scope.get('browser_planned') or '无'} / 已检查 {scope.get('browser') or '无'}",
              f"- 迁移演练：{'已执行' if result.get('timings', {}).get('migration-rehearsal') is not None else '不在本级别计划内'}",
              f"- 变更选择：{result.get('selection_reason', '')}",
@@ -380,6 +451,12 @@ def write_outputs(run_dir, result):
     if result.get('optimization'):
         lines.extend(['', '## 耗时优化', result['optimization']])
     (run_dir / 'summary.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def advance_baseline(baseline, hashes, verified):
+    for name in verified:
+        baseline[name] = hashes.get(name)  # None marks a verified deletion/rename old path.
+    return baseline
 
 
 def covered_changes(change_hashes, executed_files, executed_browsers, frontend_done, baseline):
@@ -418,24 +495,48 @@ def step_key(name, hashes, plan):
 
 
 def coverage_stats(result):
-    stats = result.get('stats', {})
-    skipped = stats.get('skipped', 0)
-    executed = max(0, stats.get('tests', 0) - skipped)
-    reuse = result.get('reuse', {})
-    reused = reuse.get('reused_tests', 0) if reuse.get('used') else 0
-    if reuse.get('used') and not reused:
-        source = reuse.get('source_result')
-        if source and Path(source).is_file():
-            previous = json.loads(Path(source).read_text(encoding='utf-8'))
-            reused = previous.get('metrics', {}).get('coverage', previous.get('stats', {}).get('tests', 0))
-    return {'executed': executed, 'reused': reused, 'coverage': executed + reused,
-            'failed': stats.get('failures', 0) + stats.get('errors', 0), 'skipped': skipped,
-            'planned_files': len(result.get('scope', {}).get('planned_backend_tests', [])),
+    combined = result.get('stats', {})
+    execution = result.get('execution_stats')
+    if execution is None:
+        if result.get('status') == 'reused' or 'backend' in result.get('resumed_steps', {}):
+            execution = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+        else:
+            execution = combined
+    reuse_stats = result.get('reuse_stats')
+    if reuse_stats is None:
+        reuse = result.get('reuse', {})
+        if reuse.get('used'):
+            requested = expand_tests(result.get('scope', {}).get('planned_backend_tests', []))
+            source = reuse.get('source_result')
+            row = None
+            if source and Path(source).is_file():
+                row = json.loads(Path(source).read_text(encoding='utf-8'))
+            elif reuse.get('source_run'):
+                row = {'run_id': reuse['source_run']}
+            reuse_stats, _ = reuse_measure(row, requested) if row else ({}, set())
+        elif 'backend' in result.get('resumed_steps', {}):
+            reuse_stats = combined
+        else:
+            reuse_stats = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+    skipped = execution.get('skipped', 0) + reuse_stats.get('skipped', 0)
+    executed = max(0, execution.get('tests', 0) - execution.get('skipped', 0))
+    reused = max(0, reuse_stats.get('tests', 0) - reuse_stats.get('skipped', 0))
+    failed = execution.get('failures', 0) + execution.get('errors', 0)
+    verified = result.get('status') in ('passed', 'reused') and not failed and not skipped
+    resumed = result.get('resumed_steps', {})
+    timings = result.get('timings', {})
+    return {'executed': executed, 'reused': reused, 'coverage': executed + reused if verified else 0,
+            'failed': failed, 'skipped': skipped,
+            'planned_files': len(expand_tests(result.get('scope', {}).get('planned_backend_tests', []))),
             'selected_files': len(result.get('scope', {}).get('backend_test_files', [])),
             'reused_files': len(result.get('reused_files', [])),
             'not_run_files': len(result.get('not_run', {}).get('backend', [])),
-            'steps_total': len(result.get('timings', {})),
-            'steps_retried': len(result.get('resumed_steps', {})) + int('backend-retry' in result.get('timings', {}))}
+            'steps_total': len(timings),
+            'steps_executed': len(result.get('executed_steps', timings)),
+            'steps_reused': len(resumed),
+            'retry_count': int(bool(resumed or 'backend-retry' in timings)),
+            'steps_retried': len(resumed) + int('backend-retry' in timings),
+            'frontend_tests': None, 'browser_tests': None}
 
 
 def attach_cleanup(path, cleaned):
@@ -637,62 +738,47 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     fingerprint, hashes = fingerprints()
     state_path = OUT_ROOT / 'latest-files.json'
-    changed, selection_reason, change_info = resolve_changes(args.changed)
+    plan = build_plan(args.level, args.changed, args.no_reuse)
+    changed, selection_reason, change_info = plan['changed'], plan['selection_reason'], plan['change_info']
     baseline = change_info['baseline']
-    tests, browsers, frontend, broad = select_incremental(changed)
-    frontend_build = False
-    if args.level == 'l1':
-        tests, browsers, frontend = ['unit'], [], True
-        selection_reason = 'L1 纯单元测试'
-    elif args.level == 'l3':
-        tests, browsers = SPECIAL, ['research', 'snapshot', 'forms', 'finance', 'e2e']
-        frontend, frontend_build = True, True
-        selection_reason = 'L3 整改专项 + 构建 + 真实浏览器联动 + 存量补录端到端'
-    elif args.level == 'l4':
-        tests, browsers = all_tests(), ['research', 'snapshot', 'forms', 'finance', 'e2e']
-        frontend, frontend_build = True, True
-        selection_reason = 'L4 全量后端 + 前端 + 浏览器 + 存量E2E + 迁移演练'
-    if args.level == 'l2' and not args.changed and not changed:
-        latest = next((row for row in previous_results() if row.get('level') == 'L2' and row.get('fingerprint') == fingerprint), None)
-        if latest and latest.get('status') == 'failed':
-            scope = latest.get('scope', {})
-            tests = scope.get('planned_backend_tests', ['unit'])
-            browsers = scope.get('browser_planned', scope.get('browser', []))
-            frontend = True
-            selection_reason = '同一指纹上次失败，保留失败范围并禁止复用更早通过证据'
-    if not tests and not browsers and not frontend:
-        tests = ['unit']
-        selection_reason += '；无业务代码变化，仅执行快速单元测试'
-    if args.level == 'l4':
-        tests = all_tests()
-        frontend_build = True
-
-    planned_files = sorted(expand_tests(tests))
+    tests, browsers, frontend, broad = (plan['planned_backend_tests'], plan['browsers'],
+                                        plan['frontend'], plan['expanded_scope'])
+    frontend_build = plan['frontend_build']
+    planned_files = plan['backend_tests']
     reuse = {'used': False, 'source_run': None}
-    if not args.no_reuse and (args.level == 'l1' or not changed):
-        old = find_reuse(args.level, tests, browsers, frontend, fingerprint)
-        if old:
-            duration = time.monotonic() - started
-            result = {'run_id':run_dir.name, 'level': args.level.upper(), 'status': 'reused', 'started_at': started_at.isoformat(),
-                      'duration_seconds': round(duration, 3), 'fingerprint': fingerprint, 'changed_files': changed,
-                      'selection_reason': selection_reason, 'scope': {'planned_backend_tests':tests, 'backend_test_files':[], 'frontend':False,'browser':[]},
-                      'reused_files': planned_files,
-                      'reuse': {'used': True, 'source_run': old['run_id']},
-                      'timings': {}, 'stats': {'tests':0}, 'failures': [],
-                      'not_run': {'backend': all_tests(),
-                                  'frontend':True, 'browser':list(BROWSERS)}}
-            result['metrics'] = coverage_stats(result)
-            write_outputs(run_dir, result)
-            print(run_dir / 'summary.md')
-            return 0
+    old = plan['reuse_candidate']
+    if old:
+        duration = time.monotonic() - started
+        reuse_stats, reused_evidence_files = reuse_measure(old, planned_files)
+        result = {'run_id':run_dir.name, 'level': args.level.upper(), 'status': 'reused', 'started_at': started_at.isoformat(),
+                  'duration_seconds': round(duration, 3), 'actual_duration_seconds': None,
+                  'fingerprint': fingerprint, 'changed_files': changed,
+                  'selection_reason': selection_reason, 'scope': {'planned_backend_tests':tests, 'backend_test_files':[], 'frontend':False,'browser':[]},
+                  'reused_files': sorted(reused_evidence_files),
+                  'reuse': {'used': True, 'source_run': old['run_id'],
+                            'source_result': str(OUT_ROOT / old['run_id'] / 'result.json')},
+                  'execution_stats': {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0},
+                  'reuse_stats': reuse_stats,
+                  'timings': {}, 'stats': reuse_stats, 'failures': [],
+                  'not_run': {'backend': all_tests(),
+                              'frontend':True, 'browser':list(BROWSERS)}}
+        result['metrics'] = coverage_stats(result)
+        write_outputs(run_dir, result)
+        print(run_dir / 'summary.md')
+        return 0
 
     env = os.environ.copy()
     env['PYTHONUNBUFFERED'] = '1'
     steps, failures = [], []
     progress = Checkpoints(run_dir, args.level, hashes, planned_files, args.no_reuse)
-    frontend_build = frontend_build or bool(browsers) or any(p.removeprefix('investment-app/').startswith('frontend/') for p in changed) and args.level == 'l2'
 
     def complete(step):
+        if step['name'] == 'backend':
+            if step.get('continued_from'):
+                step['execution_stats'] = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+            else:
+                # Capture the raw retry report before Checkpoints combines historical cases.
+                step['execution_stats'] = junit_measure(logs/'backend.xml', set(planned_files))[0]
         steps.append(step)
         progress.record(step)
         if step['exit_code']:
@@ -718,6 +804,14 @@ def main():
             complete(future.result())
 
     stats, executed_files = junit_report(logs/'backend.xml')
+    execution_stats = next((step['execution_stats'] for step in steps if step['name'] == 'backend'),
+                           {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0})
+    if 'backend' in progress.resumed:
+        reuse_stats = junit_measure(logs/'backend.xml', set(planned_files))[0]
+    elif progress.carried_files:
+        reuse_stats = junit_measure(logs/'backend.xml', set(progress.carried_files))[0]
+    else:
+        reuse_stats = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
     missing = sorted(set(planned_files) - executed_files)
     if missing or any(stats.get(k) for k in ('skipped','failures','errors')):
         failures.append({'step':'backend-scope', 'reason':f'必测文件缺失 {missing}，JUnit {stats}',
@@ -754,6 +848,7 @@ def main():
         optimization = f'本次后端实跑 {backend_seconds:.1f}s，当前尝试总耗时 {duration:.1f}s。'
     result = {'run_id': run_dir.name, 'level': args.level.upper(), 'status': status,
               'started_at': started_at.isoformat(), 'duration_seconds': round(duration, 3),
+              'actual_duration_seconds': round(duration, 3),
               'target_seconds': targets.get(args.level),
               'target_met': duration <= targets[args.level] if args.level in targets else None,
               'fingerprint': fingerprint, 'changed_files': changed, 'selection_reason': selection_reason,
@@ -764,7 +859,8 @@ def main():
               'resumed_steps':progress.resumed, 'continued_backend_files':progress.carried_files,
               'fresh_backend_files':[] if 'backend' in progress.resumed else sorted(executed_files-set(progress.carried_files)),
               'executed_steps':[step['name'] for step in steps if 'continued_from' not in step],
-              'reuse': reuse, 'timings': {step['name']: step['duration_seconds'] for step in steps},
+              'reuse': reuse, 'execution_stats': execution_stats, 'reuse_stats': reuse_stats,
+              'timings': {step['name']: step['duration_seconds'] for step in steps},
               'stats': stats, 'failures': failures,
               'not_run': {'backend': sorted(set(all_tests()) - executed_files), 'frontend': not frontend,
                           'browser': sorted(set(browsers or BROWSERS) - set(executed_browsers))},
@@ -781,12 +877,7 @@ def main():
             print(run_dir / 'summary.md')
             # A quick local check must not consume the next incremental change set.
             return 0
-        for name in list(baseline):
-            if name not in hashes and name in verified:
-                baseline.pop(name)
-        for name in verified:
-            if name in hashes:
-                baseline[name] = hashes[name]
+        advance_baseline(baseline, hashes, verified)
         if args.level == 'l4':
             baseline = dict(hashes)  # A full real release run legitimately verifies everything.
         save_json(state_path, baseline)

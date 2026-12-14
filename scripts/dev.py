@@ -35,7 +35,8 @@ def compact_result(row):
     return {
         'status': row.get('status'), 'run_id': row.get('run_id'),
         'duration_seconds': row.get('duration_seconds'),
-        'actual_duration_seconds': None if reused_source else row.get('duration_seconds'),
+        'actual_duration_seconds': row.get('actual_duration_seconds',
+                                            None if reused_source else row.get('duration_seconds')),
         **metrics,
         'reused_source': reused_source,
         'timings': row.get('timings', {}),
@@ -120,6 +121,16 @@ def cleanup(args):
     return test_resources.sweep(args.historical, not args.apply)
 
 
+def impact(paths=None):
+    plan = test_runner.build_plan('l2', paths or None)
+    return {'changed': plan['changed'], 'selection_reason': plan['selection_reason'],
+            'backend_tests': plan['backend_tests'], 'browsers': plan['browsers'],
+            'frontend_unit': plan['frontend'], 'frontend_build': plan['frontend_build'],
+            'expanded_scope': plan['expanded_scope'],
+            'reusable_backend_tests': plan['reusable_backend_tests'],
+            'reuse_source': (plan['reuse_candidate'] or {}).get('run_id')}
+
+
 def verify(args):
     command = [str(ROOT / '.venv/bin/python'), str(ROOT / 'scripts/test_runner.py')]
     command += args.args or ['l2']
@@ -176,11 +187,7 @@ def main():
                     'unverified': state['unverified'], 'verified_uncommitted': state['verified_uncommitted'],
                     'effective_changed': state['changed'], 'completely_unchanged': state['completely_unchanged']}
         else:
-            selected, reason, _ = test_runner.resolve_changes(args.path)
-            tests, browsers, frontend, broad = test_runner.select_incremental(selected)
-            data = {'changed': selected, 'selection_reason': reason,
-                    'backend_tests': sorted(test_runner.expand_tests(tests)),
-                    'browsers': browsers, 'frontend': frontend, 'expanded_scope': broad}
+            data = impact(args.path)
     elif args.command == 'errors':
         data = errors(); code = int(data.get('status') == 'failed')
     elif args.command == 'cleanup':

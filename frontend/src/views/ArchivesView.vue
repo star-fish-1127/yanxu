@@ -1,0 +1,10 @@
+<script setup lang="ts">
+import { computed,onMounted,ref } from 'vue'
+import { get } from '../api'
+import { stateText,stateType } from '../format'
+const versions=ref<any[]>([]),selected=ref<any>(null),error=ref(''),q=ref('')
+const filtered=computed(()=>{const query=q.value.trim().toLowerCase();return query?versions.value.filter(v=>[v.security_name,v.ticker,v.status,v.kind,v.as_of,`v${v.number}`].some(x=>String(x).toLowerCase().includes(query))):versions.value})
+async function load(){try{versions.value=(await get<{versions:any[]}>('/versions?limit=500')).versions}catch(e){error.value=(e as Error).message}}
+async function detail(id:string){selected.value=await get(`/versions/${id}`)}onMounted(load)
+</script>
+<template><section><div class="page-head"><div><h3>研究档案与版本</h3><p>输入、工作簿、报告、spec、校验日志与哈希统一归档。</p></div></div><div v-if="error" class="banner danger">{{error}}</div><div class="card"><div class="form-field"><label>检索研究档案</label><input v-model="q" aria-label="检索研究档案" placeholder="名称、代码、版本、状态或研究日" /></div></div><div class="card table-wrap"><table class="data-table"><thead><tr><th>标的</th><th>版本</th><th>类型</th><th>研究日</th><th>状态</th><th>成果</th></tr></thead><tbody><tr v-for="v in filtered" :key="v.id"><td><router-link class="link" :to="`/research/${v.id}`">{{v.security_name}}</router-link><br><span class="muted small">{{v.ticker}}</span></td><td>V{{v.number}}</td><td>{{v.kind}}</td><td>{{v.as_of}}</td><td><span class="tag" :class="stateType(v.status)">{{stateText[v.status]||v.status}}</span></td><td><button class="btn-secondary" @click="detail(v.id)">查看文件</button></td></tr></tbody></table></div><el-drawer v-model="selected" title="版本成果" size="480px"><div v-if="selected"><h4>{{selected.security_name}} · V{{selected.number}}</h4><div v-for="file in selected.artifacts" :key="file.id" style="padding:10px 0;border-bottom:1px solid #eee"><a class="link" :href="file.download_url">{{file.name}}</a><p class="small muted">{{file.kind}} · {{file.size}} bytes</p><p class="code" style="word-break:break-all">{{file.sha256}}</p></div></div></el-drawer></section></template>

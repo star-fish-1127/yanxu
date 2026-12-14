@@ -1,0 +1,9 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { post } from '../api'
+import { fmt,pct } from '../format'
+const router=useRouter(),price=ref('80'),anchor=ref('100'),discount=ref('0.2'),result=ref<{margin:string;upside:string;cap:string}|null>(null),error=ref('')
+async function run(){error.value='';try{result.value=await post('/valuation/calculate',{price:price.value,anchor:anchor.value,required_discount:discount.value})}catch(e){error.value=(e as Error).message}}
+</script>
+<template><section><div class="page-head"><div><h3>估值实验室</h3><p>通用公式快速理解；公司正式模型请进入模型工作台。</p></div><button class="btn-primary" @click="router.push('/model')">进入完整模型工作台</button></div><div class="grid-2"><div class="card"><h4>通用估值关系</h4><div class="form-field"><label>股价（HKD）</label><input v-model="price" type="number" min="0.01" step="0.01" /></div><div class="form-field"><label>主锚（HKD）</label><input v-model="anchor" type="number" step="0.01" /></div><div class="form-field"><label>要求折价</label><input v-model="discount" type="number" min="0" max="0.99" step="0.01" /></div><button class="btn-primary" @click="run">计算</button><div v-if="error" class="error-text small" style="margin-top:12px">{{error}}</div></div><div v-if="result" class="card"><h4>后端计算结果</h4><div class="metric"><div class="metric-label">安全边际</div><div class="metric-value">{{pct(result.margin)}}</div><p class="small muted">1 − 股价 ÷ 主锚</p></div><div class="metric" style="margin-top:12px"><div class="metric-label">上行空间</div><div class="metric-value">{{pct(result.upside)}}</div><p class="small muted">主锚 ÷ 股价 − 1</p></div><div class="metric" style="margin-top:12px"><div class="metric-label">折价上限</div><div class="metric-value">{{fmt(result.cap)}} HKD</div><p class="small muted">主锚 × (1 − 要求折价)</p></div></div></div></section></template>

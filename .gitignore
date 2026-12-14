@@ -1,0 +1,64 @@
+# Runtime credentials and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.cookie
+cookies.json
+
+# Dependencies and generated code
+.venv/
+node_modules/
+.npm-cache/
+dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+playwright-report/
+test-results/
+
+# Local data, databases, backups and task state
+var/*
+!var/.gitkeep
+.project/
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite3
+
+# Logs and temporary outputs
+*.log
+.DS_Store
+
+# Evidence is local by default; only reproducible test probes/baselines are tracked.
+evidence/*
+!evidence/baseline/
+evidence/baseline/*
+!evidence/baseline/original-assets.sha256.json
+!evidence/phase12-recheck-1214/
+evidence/phase12-recheck-1214/*
+!evidence/phase12-recheck-1214/probe.py
+!evidence/phase12-recheck-1214/probe.js
+!evidence/phase12-recheck-1214/forms.js
+!evidence/review-1214-acceptance/
+evidence/review-1214-acceptance/*
+!evidence/review-1214-acceptance/finance_check.py
+!evidence/review-1214-acceptance/runner_check.py
+!evidence/phase12-independent/
+evidence/phase12-independent/*
+!evidence/phase12-independent/check.py
+!evidence/phase12-independent/duplicate.py
+!evidence/phase1-recheck/
+evidence/phase1-recheck/*
+!evidence/phase1-recheck/probe.py
+!evidence/phase1-recheck/extra.py
+!evidence/independent-1214-final/
+evidence/independent-1214-final/*
+!evidence/independent-1214-final/audit.py
+!evidence/independent-1214-final/boundary.py
+!evidence/independent-1214-final/mixed.py
+!evidence/independent-1214-final/probe.js

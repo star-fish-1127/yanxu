@@ -1,0 +1,115 @@
+{
+  "backend/app/services/finance_service.py": [
+    "test_phase2_finance.py",
+    "test_phase12_remediation.py",
+    "test_recheck_1214.py",
+    "test_phase12_joint.py",
+    "test_review_1214.py"
+  ],
+  "backend/app/api/finance.py": [
+    "test_phase2_finance.py",
+    "test_phase12_remediation.py",
+    "test_recheck_1214.py",
+    "test_review_1214.py"
+  ],
+  "backend/app/api/versions.py": [
+    "test_core.py",
+    "test_phase1_recheck_fixes.py",
+    "test_phase12_remediation.py",
+    "test_round3_workflows.py",
+    "test_review_1214.py"
+  ],
+  "backend/app/api/jobs.py": [
+    "test_job_controls.py",
+    "test_phase1_recheck_fixes.py",
+    "test_recheck_1214.py"
+  ],
+  "backend/app/services/job_service.py": [
+    "test_job_controls.py",
+    "test_phase1_recheck_fixes.py",
+    "test_phase1_snapshots.py",
+    "test_recheck_1214.py"
+  ],
+  "backend/app/services/snapshot_service.py": [
+    "test_phase1_recheck_fixes.py",
+    "test_phase1_snapshots.py",
+    "test_phase12_remediation.py"
+  ],
+  "backend/app/services/thresholds.py": [
+    "test_phase1_recheck_fixes.py",
+    "test_phase1_snapshots.py",
+    "test_phase12_remediation.py",
+    "test_recheck_1214.py"
+  ],
+  "backend/app/worker.py": [
+    "test_phase1_recheck_fixes.py",
+    "test_phase1_snapshots.py",
+    "test_phase12_remediation.py",
+    "test_phase12_joint.py",
+    "test_round3_workflows.py"
+  ],
+  "backend/app/api/simulations.py": [
+    "test_round3_simulations.py",
+    "test_round3_units.py",
+    "test_simulation_drivers.py"
+  ],
+  "backend/app/services/skill_service.py": [
+    "test_round3_simulations.py",
+    "test_simulation_parity.py",
+    "test_simulation_drivers.py",
+    "test_skill_integration.py"
+  ],
+  "backend/app/services/research_service.py": [
+    "test_core.py",
+    "test_round2_acceptance.py",
+    "test_round3_workflows.py"
+  ],
+  "frontend/src/views/ResearchDetail.vue": [
+    "browser:research",
+    "browser:snapshot",
+    "browser:finance",
+    "e2e"
+  ],
+  "frontend/src/views/FinanceView.vue": [
+    "browser:forms",
+    "browser:finance",
+    "e2e"
+  ],
+  "frontend/src/views/NewResearch.vue": [
+    "browser:forms"
+  ],
+  "backend/app/schemas.py": [
+    "test_phase2_finance.py",
+    "test_review_1214.py",
+    "test_phase12_remediation.py",
+    "test_round3_workflows.py"
+  ],
+  "backend/app/models.py": [
+    "test_phase2_finance.py",
+    "test_review_1214.py",
+    "test_phase1_snapshots.py"
+  ],
+  "backend/tests/test_review_1214.py": [
+    "test_review_1214.py"
+  ],
+  "evidence/review-1214-acceptance/finance_check.py": [
+    "test_review_1214.py"
+  ],
+  "evidence/review-1214-acceptance/runner_check.py": [
+    "test_acceptance_runner.py"
+  ],
+  "scripts/test_runner.py": [
+    "unit",
+    "test_acceptance_runner.py"
+  ],
+  "scripts/test-map.json": [
+    "test_acceptance_runner.py"
+  ],
+  "backend/alembic/versions/20261213_0007_actual_record_units.py": [
+    "test_review_1214.py",
+    "test_phase12_remediation.py",
+    "test_core.py",
+    "test_round3_workflows.py",
+    "test_phase2_finance.py"
+  ]
+}

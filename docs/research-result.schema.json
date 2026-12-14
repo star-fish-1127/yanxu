@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Yanxu Agent evidence draft v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticker", "as_of", "model", "analysis", "sources", "facts", "assumptions", "gaps"],
+  "properties": {
+    "ticker": {"type": "string", "pattern": "^[0-9]{5}\\.HK$"},
+    "as_of": {"type": "string", "format": "date"},
+    "model": {"enum": ["income", "growth", "cyclical", "unsupported"]},
+    "analysis": {"type": "string", "minLength": 1},
+    "input_config": {
+      "type": "object",
+      "description": "Only for a supported initial model: complete company input. Updates use facts/assumptions overlays and may not replace the whole baseline."
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "locator", "published_at", "reference"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "title": {"type": "string", "minLength": 1},
+          "locator": {"type": "string", "minLength": 1},
+          "published_at": {"type": "string", "format": "date"},
+          "reference": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["metric", "period", "value", "unit", "basis", "source_id"],
+        "properties": {
+          "metric": {"type": "string", "minLength": 1},
+          "period": {"type": "string", "minLength": 1},
+          "value": {"type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$"},
+          "unit": {"type": "string", "minLength": 1},
+          "currency": {"type": "string", "enum": ["CNY", "HKD", "USD", "人民币", "港元", "美元"]},
+          "basis": {"type": "string", "minLength": 1},
+          "source_id": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["metric", "period", "scenario", "value", "unit", "reason", "source_id"],
+        "properties": {
+          "metric": {"type": "string", "minLength": 1},
+          "period": {"type": "string", "minLength": 1},
+          "scenario": {"enum": ["bear", "base", "bull"]},
+          "value": {"type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$"},
+          "unit": {"type": "string", "minLength": 1},
+          "currency": {"type": "string", "enum": ["CNY", "HKD", "USD", "人民币", "港元", "美元"]},
+          "reason": {"type": "string", "minLength": 1},
+          "source_id": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "gaps": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  }
+}

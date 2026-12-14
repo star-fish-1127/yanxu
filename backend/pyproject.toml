@@ -1,0 +1,11 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "integration: real PostgreSQL and local Skills",
+  "external: real external CLI or network; never auto-passed",
+]
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["app/main.py"]

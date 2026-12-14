@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@bytedance/doubao-cli": "2.40.2"
+  }
+}

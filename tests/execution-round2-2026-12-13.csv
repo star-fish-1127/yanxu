@@ -1,0 +1,36 @@
+用例编号,优先级,执行环境,覆盖需求,预期结果,第二轮实际结果,第二轮状态,证据,说明
+T01,P0,浏览器+正式库,原型;股票池,默认五套正式研究按更新日排序；演示不进入默认股票池。,正式池五套、别名检索、CSV 顺序一致；演示隔离。,通过,evidence/round2/e2e.txt; backend/tests/test_core.py,第二轮 14 项 E2E 全通过
+T02,P0,测试库,证券与身份,繁简体、别名、代码及大小写解析一致；未知或跨市场交易代码不臆造证券。,同一证券与未找到响应均符合原预期。,通过,evidence/round2/all-backend.txt,test_core
+T03,P0,测试库,幂等与任务幂等,相同 Key 和参数只产生一个任务；参数变化拒绝复用；重复提交不产生副作用。,同键并发出错竞态已修复；重复请求返回同一任务，参数变化 409。,通过,evidence/round2/controls.txt;evidence/round2/all-backend.txt,并发用例修复后连续及全量回归通过
+T04,P0,一次性测试库+原始资产,数据迁移与备份,七套既有成果各导入一次；五个正式、一个周期演示、一个合成样例；再次导入不重复。,首次导入 7，第二次跳过 7；5 正式+2 演示；原始哈希不变。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/original-assets-final.json,原始 38/38 一致
+T05,P0,真实项目运行时,Agent 配置与诊断,诊断返回可执行路径、版本、非交互模式及脱敏错误。,真实 2.40.2 可执行，诊断与页面均显示认证状态而非伪成功。,通过,evidence/round2/all-backend.txt;evidence/round2/e2e.txt,真实 CLI 成功另行判断
+T06,P0,真实豆包 CLI+项目隔离环境,Agent 配置与诊断,真实最小任务成功并保留退出码、输出和版本。,真实入口执行，exit=1；auth_unavailable 安全存储/login；无成功输出。,外部阻塞,evidence/round2/external-cli.txt; var/test-runs/c590c8cfb97e/external-probe/logs/agent.execution.json,不得由固定草稿替代
+T07,P0,真实进程故障注入+测试库,Agent 配置与诊断,缺包、无登录、非零退出、超时、截断、无引用和越界字段均明确失败或待补。,非零 quota/auth/permission 分类、非法 JSON、缺来源、截止日及原值换算均通过控制测试。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/all-backend.txt,真实 CLI 登录状态另见 T06
+T08,P0,浏览器+测试库,状态机与任务中心,任务呈现排队、处理、验收、复核、发布及真实进度，日志可追溯。,事件序列和浏览器任务页真实可读。,通过,evidence/round2/all-backend.txt;evidence/round2/e2e.txt,test_core.test_t08_job_progress_and_events
+T09,P0,测试库+受控进程,状态机与任务中心,取消中断执行并保留终态；超时任务不伪成功且可重试。,cancel/timeout、最终提交取消保护、迟到成功保护均通过。,通过,evidence/round2/all-backend.txt;evidence/round2/controls.txt,旧令牌不能覆盖新终态
+T10,P0,并发数据库,状态机与任务中心,单 Worker、多 Worker 下同一任务最多执行一次；过期租约可安全接管。,FOR UPDATE SKIP LOCKED、接管、过期人工确认、旧令牌拒绝均通过。,通过,evidence/round2/all-backend.txt;evidence/round2/controls.txt,不再自动重排为成功
+T11,P0,真实公开授权来源+真实 CLI,证据与事实表,使用已授权真实来源获取新标的财报；缺页码或无法核实的数据保持待核实。,真实 CLI 入口实际调用为 auth_required；来源结构和截止日程序校验通过。,外部阻塞,evidence/round2/external-research.txt;evidence/round2/all-backend.txt,固定来源只验证程序分支
+T12,P0,测试库,证据与事实表,正确换算万元与亿元，标明历史和预测口径，缺字段返回未知。,千元/万元/亿元转换、TTM、期间与单位不匹配、原值保留均通过。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/all-backend.txt,新增净利润 159190 万元→15.919 亿元映射
+T13,P0,浏览器+测试库,股票池,股票池展示现价、三锚、真实灯号、更新日期和复核结论；演示隔离。,七灯真实状态、池筛选和演示隔离通过。,通过,evidence/round2/e2e.txt;evidence/round2/all-backend.txt,六份研究页无未渲染值
+T14,P0,浏览器+测试库,股票池,支持价格、目标收益率、安全边际、基本面、证据及综合条件筛选。,七状态、有效期、目标/折价与综合资格控制及筛选 E2E 通过。,通过,evidence/round2/controls.txt;evidence/round2/e2e.txt,综合 qualified 不是单一价格灯
+T15,P0,浏览器+测试库,研究详情与 CSV,七类信息完整、无未渲染字段，Word 下载与 CSV 导出成功且筛选一致。,六份研究七页签、Word 下载、筛选 CSV 均通过。,通过,evidence/round2/e2e.txt,真实浏览器下载
+T16,P0,真实 Workbook+浏览器,计算服务与模型工作台,收息类调参改变相应股息、锚点和持有期回报，不改变无关主模型。,保利 payout 50%→40% 主锚 27.7451→22.1961，页面三情景和热力图通过。,通过,evidence/round2/specialist-simulations.json;evidence/round2/e2e.txt,真实后端重算
+T17,P0,真实 Workbook+浏览器,计算服务与模型工作台,增长类调参重算正常化盈利、SFCF、净现金和退出估值。,网易净现金 100%→80% 主锚 176.4026→163.6501，满足 176.40/163.65。,通过,evidence/round2/specialist-simulations.json;evidence/round2/e2e.txt,未使用 JS 近似公式
+T18,P0,真实 Workbook+浏览器,计算服务与模型工作台,周期类商品价格路径、正常化退出和期限约束正确联动。,油价路径 20→15 的退出价不变且最高价不升，周期演示 E2E 通过。,通过,evidence/round2/specialist-simulations.json;evidence/round2/e2e.txt,演示不进入正式池
+T19,P0,测试库,模型管理,不支持的模型不得套收益类参数，非正利润不能产生误导性锚点。,周生生 unsupported 仅有来源草稿、无 XLSX；非正利润 anchor=null、qualified=false。,通过,evidence/round2/all-backend.txt;evidence/round2/specialist-simulations.json,真实 CLI 周生生入口另见 T32
+T20,P0,测试库,成果生成与质量门禁,真实 XLSX、MD、Word 与 spec 存在且可下载，报告数字来自同一重算版本。,通用首次及网易/青啤/中海油均生成完整成果并通过原字段级验收。,通过,evidence/round2/integration.txt;evidence/round2/e2e.txt,报告数字全部由 Recalc 或显式目标上下文生成
+T21,P0,真实原 Skill+测试库,计算服务,低买高卖、股息跨期、再投资、除息前后现金回收及持有期拆解通过原脚本扰动。,收息/增长/周期构建后原 verify_holding 及扰动通过；周期缺参公式修复后通过。,通过,evidence/round2/integration.txt;evidence/round2/price-refresh.txt,任务内修正缺数据分支，原 Skill 未改
+T22,P0,浏览器+测试库,实盘模拟,实际价格只记已发生现金流，不复位持有期或伪造复盘收益。,actuals 断言和页面展示通过。,通过,evidence/round2/all-backend.txt;evidence/round2/e2e.txt,test_core.test_t22_actuals
+T23,P0,真实 CLI+完整计算与发布链,研究主链,受支持新标的从输入到首次研究、成果、待复核和人工发布完整留痕。,受控首次链已到 pending_review 且全套验收通过；真实 CLI 首次入口为 auth_required。,外部阻塞,evidence/round2/integration.txt;evidence/round2/external-research.txt,程序链路通过，真实 Agent 首次成功不得冒充
+T24,P0,真实 CLI+真实公开报价,研究主链,已有证券可分别财报更新和价格刷新；前者生成新版本，后者不改原假设。,固定草稿单驱动财报更新已完整发布；真实报价刷新已通过。真实 CLI 更新入口 auth_required。,外部阻塞,evidence/round2/integration.txt;evidence/round2/price-refresh.txt;evidence/round2/external-research.txt,程序两项链路均通过，外部仅 CLI 财报更新
+T25,P0,完整数据库事务,成果生成与质量门禁,仅同版本全部验收、哈希一致且人工复核通过才可发布；伪造、篡改、重复复核拒绝。,完整正例可发布；spec-only、缺文件、无日志、篡改、双重发布均拒绝。,通过,evidence/round2/backend-regression.txt;evidence/round2/integration.txt;evidence/round2/e2e.txt,spec 不再等于验收证明
+T26,P0,浏览器+测试库,人工复核与版本比较,首次人工复核唯一生效，版本比较只展示可追溯变化。,重复复核拒绝；V1/V2 价格变化浏览器比较通过。,通过,evidence/round2/all-backend.txt;evidence/round2/e2e.txt,另测异目标与跨证券拒绝
+T27,P0,安全与边界测试,安全与本地部署,公告含无关指令，关注问题含命令字符，尝试越界文件与跨站请求，不执行附带指令。,提示内容仅为不可信请求数据、canary 未创建；越界路径 403；CSRF 与跨站用例通过。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/all-backend.txt,受控提示测试不冒充真实 CLI
+T28,P0,故障注入+空库空目录,任务原子性与恢复,模拟落盘后 DB 失败、崩溃、备份恢复和重启，无半发布，孤立文件可识别。,DB commit 故障无版本记录且成果进入 orphans/failure.json；全新恢复 8 版 51 件哈希一致。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/restore.txt,事务、目录及隔离记录齐全
+T29,P0,中文空格目录+全新恢复环境,安全与本地部署,应用复制到带空格和中文路径，按说明装项目依赖，换证券与预测年度后仍执行，原始成果不变。,中文路径真实构建全通过，中文+空格输入隔离通过，空库空目录恢复通过，38 原件不变。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/integration.txt;evidence/round2/restore.txt;evidence/round2/original-assets-final.json,预测年度与字段映射使用输入驱动，不新增行业模板
+T30,P0,环境隔离+浏览器,安全与本地部署,停止应用、模拟输入缺失和重启，业务状态可查且无数据损坏。,stop/start、缺失输入、迁移与六份研究重启可见通过。,通过,evidence/round2/all-backend.txt;evidence/round2/e2e.txt,Alembic 20261213_0002 head
+T31,P0,测试库,成果生成与质量门禁,缺 spec、字段不一致、哈希变化、Word 缺失和报告占位字段均阻止发布。,缺 spec、篡改、假通过与缺文件负例均拒绝，报告无占位。,通过,evidence/round2/backend-regression.txt;evidence/round2/e2e.txt,完整正例不是 spec-only
+T32,P0,真实 CLI+测试库,模型管理,从未支持行业的新研究入口进入，财务证据可保存，模型缺口明确且不伪算。,固定 unsupported 草稿只存 needs_data；真实周生生 CLI 入口实际为 auth_required。,外部阻塞,evidence/round2/external-research.txt;evidence/round2/all-backend.txt,程序缺口处理通过，不套收息模型
+T33,P0,测试库+浏览器,人工复核与版本比较,同证券同口径列出锚点、价格、假设、质量及结论变化，异口径禁止误导。,同口径 difference 正确，目标 10%→15% 和跨证券均 422；E2E 通过。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/e2e.txt,comparison_basis 含 margin 与 target
+T34,P0,测试库+浏览器,人工复核与版本比较,发布/驳回保留理由，驳回后可完整重做并保留旧版本和父任务。,双重发布拒绝；驳回理由保存，retry 返回新 ID 和父任务，旧版本保持 rejected。,通过,evidence/round2/acceptance-controls.txt;evidence/round2/all-backend.txt,未删除旧审计
+T35,P0,浏览器+测试库,搜索与术语,中文繁简、英文别名和三十条术语有解释；关键投资条件可验证。,别名与三十条术语 E2E 通过；原工作簿准入、critical、有效期、blocker、绿灯数均纳入。,通过,evidence/round2/e2e.txt;evidence/round2/controls.txt,恢复完整投资准入而非仅价格条件

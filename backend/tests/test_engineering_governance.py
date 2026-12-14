@@ -568,3 +568,26 @@ def test_g02_forced_fresh_single_retry_and_legacy_unavailable(tmp_path, monkeypa
     assert unknown['metrics']['attempt_count'] == 'unavailable'
     assert '实际重试 unavailable' in (unknown_dir / 'summary.md').read_text()
     assert dev.summary()['retry_count'] == 'unavailable'
+
+
+def test_independent_alpha_and_beta_tasks_do_not_share_retry_count(tmp_path, monkeypatch):
+    root, backend, out = _f04_runtime(tmp_path, monkeypatch)
+    (root / 'alpha.py').write_text('alpha = 1\n')
+    (root / 'beta.py').write_text('beta = 1\n')
+    (backend / 'tests/test_alpha.py').write_text('def test_alpha(): assert False\n')
+    (backend / 'tests/test_beta.py').write_text('def test_beta(): assert True\n')
+    monkeypatch.setattr(runner, 'UNIT_TEST_FILES', {'test_alpha.py', 'test_beta.py'})
+    task = {'fingerprint': 'alpha-fp', 'changed': ['alpha.py'], 'test': 'test_alpha.py'}
+    monkeypatch.setattr(runner, 'fingerprints', lambda: (task['fingerprint'], {}))
+    monkeypatch.setattr(runner, 'resolve_changes', lambda *a, **k: (list(task['changed']), '独立临时任务', {
+        'baseline': {}, 'baseline_status': 'valid', 'git': {'available': True, 'files': list(task['changed'])}}))
+    monkeypatch.setattr(runner, 'select_incremental', lambda changed: ([task['test']], [], False, False))
+    code, alpha, _ = _f04_run(out, monkeypatch)
+    assert code == 1 and alpha['metrics']['retry_count'] == 0
+    task.update(fingerprint='beta-fp', changed=['beta.py'], test='test_beta.py')
+    code, beta, _ = _f04_run(out, monkeypatch)
+    assert code == 0 and beta['status'] == 'passed'
+    assert (beta['metrics']['retry_count'], beta['metrics']['attempt_count']) == (0, 1)
+    assert beta['metrics']['steps_reused'] == 0 and beta['resumed_steps'] == {}
+    assert beta['continued_backend_files'] == []
+    assert dev.summary()['retry_count'] == 0

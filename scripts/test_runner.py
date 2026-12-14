@@ -301,18 +301,28 @@ def previous_results():
     return sorted(rows, key=lambda row: row.get('started_at', ''), reverse=True)
 
 
-def continued_retry_count(progress):
-    """Count attempts in the existing checkpoint chain; legacy gaps stay unknown."""
+def continued_retry_count(progress, fingerprint, changed, planned_files):
+    """Count retries only within the same attempt chain, not merely on the same day."""
     if progress.source is None:
         return 0
     try:
         previous = json.loads((progress.source / 'result.json').read_text(encoding='utf-8'))
-        count = previous['retry_count']
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            return None
-        return count + 1
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
+    previous_changed = set(previous.get('changed_files', []))
+    current_changed = set(changed)
+    scope = previous.get('scope', {})
+    previous_tests = set(scope.get('backend_tests') or expand_tests(scope.get('planned_backend_tests', [])))
+    same_inputs = (previous.get('fingerprint') == fingerprint
+                   and previous_changed == current_changed and previous_tests == set(planned_files))
+    shared_change = bool(current_changed & previous_changed)
+    actually_continued = bool(progress.resumed or progress.carried_files)
+    if not (same_inputs or shared_change or actually_continued):
+        return 0
+    count = previous.get('retry_count')
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return None
+    return count + 1
 
 
 def find_reuse(level, tests, browsers, frontend, fingerprint):
@@ -805,7 +815,6 @@ def main():
     env['PYTHONUNBUFFERED'] = '1'
     steps, failures = [], []
     progress = Checkpoints(run_dir, args.level, hashes, planned_files, args.no_reuse)
-    retry_count = continued_retry_count(progress)
 
     def complete(step):
         if step['name'] == 'backend':
@@ -881,6 +890,7 @@ def main():
     if args.level == 'l4':
         backend_seconds = next((s['duration_seconds'] for s in steps if s['name']=='backend'), 0)
         optimization = f'本次后端实跑 {backend_seconds:.1f}s，当前尝试总耗时 {duration:.1f}s。'
+    retry_count = continued_retry_count(progress, fingerprint, changed, planned_files)
     result = {'run_id': run_dir.name, 'level': args.level.upper(), 'status': status,
               'started_at': started_at.isoformat(), 'duration_seconds': round(duration, 3),
               'actual_duration_seconds': round(duration, 3),
